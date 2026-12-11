@@ -258,6 +258,7 @@ void wpas_dbus_signal_preq(struct wpa_supplicant *wpa_s,
 void wpas_dbus_signal_eap_status(struct wpa_supplicant *wpa_s,
 				 const char *status, const char *parameter);
 void wpas_dbus_signal_psk_mismatch(struct wpa_supplicant *wpa_s);
+void wpas_dbus_signal_sae_password_mismatch(struct wpa_supplicant *wpa_s);
 void wpas_dbus_signal_sta_authorized(struct wpa_supplicant *wpa_s,
 				     const u8 *sta);
 void wpas_dbus_signal_sta_deauthorized(struct wpa_supplicant *wpa_s,
@@ -298,7 +299,8 @@ void wpas_dbus_signal_nan_discovery_result(struct wpa_supplicant *wpa_s,
 					   int peer_publish_id,
 					   const u8 *peer_addr,
 					   bool fsd, bool fsd_gas,
-					   const u8 *ssi, size_t ssi_len);
+					   const u8 *ssi, size_t ssi_len,
+					   const u8 *orig_addr);
 void wpas_dbus_signal_nan_replied(struct wpa_supplicant *wpa_s,
 				  enum nan_service_protocol_type srv_proto_type,
 				  int publish_id, int peer_subscribe_id,
@@ -624,6 +626,11 @@ static inline void wpas_dbus_signal_psk_mismatch(struct wpa_supplicant *wpa_s)
 {
 }
 
+static inline void
+wpas_dbus_signal_sae_password_mismatch(struct wpa_supplicant *wpa_s)
+{
+}
+
 static inline
 void wpas_dbus_signal_sta_authorized(struct wpa_supplicant *wpa_s,
 				     const u8 *sta)
@@ -716,7 +723,8 @@ wpas_dbus_signal_nan_discovery_result(struct wpa_supplicant *wpa_s,
 				      int subscribe_id,
 				      int peer_publish_id, const u8 *peer_addr,
 				      bool fsd, bool fsd_gas,
-				      const u8 *ssi, size_t ssi_len)
+				      const u8 *ssi, size_t ssi_len,
+				      const u8 *orig_addr)
 {
 }
 

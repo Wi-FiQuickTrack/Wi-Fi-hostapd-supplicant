@@ -29,7 +29,7 @@
 #define DEFAULT_P2P_INTRA_BSS 1
 #define DEFAULT_P2P_GO_MAX_INACTIVITY (5 * 60)
 #define DEFAULT_P2P_OPTIMIZE_LISTEN_CHAN 0
-#define DEFAULT_BSS_MAX_COUNT 200
+#define DEFAULT_BSS_MAX_COUNT 1000
 #define DEFAULT_BSS_EXPIRATION_AGE 180
 #define DEFAULT_BSS_EXPIRATION_SCAN_COUNT 2
 #define DEFAULT_MAX_NUM_STA 128
@@ -48,6 +48,7 @@
 #define DEFAULT_EXTENDED_KEY_ID 0
 #define DEFAULT_SCAN_RES_VALID_FOR_CONNECT 5
 #define DEFAULT_MLD_CONNECT_BAND_PREF MLD_CONNECT_BAND_PREF_AUTO
+#define DEFAULT_SECURITY_PROFILES 0
 
 #include "config_ssid.h"
 #include "wps/wps.h"
@@ -456,6 +457,11 @@ struct wpa_dev_ik {
 	 * pmkid - PMKID used in the previous connection with the device
 	 */
 	struct wpabuf *pmkid;
+
+	/**
+	 * akmp - AKMP suite used in the previous connection with the device
+	 */
+	int akmp;
 };
 
 
@@ -481,6 +487,7 @@ struct wpa_dev_ik {
 #define CFG_CHANGED_DISABLE_BTM BIT(19)
 #define CFG_CHANGED_BGSCAN BIT(20)
 #define CFG_CHANGED_FT_PREPEND_PMKID BIT(21)
+#define CFG_CHANGED_P2P_DISABLED BIT(22)
 
 /**
  * struct wpa_config - wpa_supplicant configuration data
@@ -899,14 +906,21 @@ struct wpa_config {
 	int p2p_optimize_listen_chan;
 
 	int p2p_6ghz_disable;
-	bool p2p_pairing_setup;
-	bool p2p_pairing_cache;
 	int p2p_bootstrap_methods;
 	int p2p_pasn_type;
 	int p2p_comeback_after;
 	bool p2p_twt_power_mgmt;
 	bool p2p_chan_switch_req_enable;
 	int p2p_reg_info;
+
+	/**
+	 * p2p_assisted_dfs_chan_enable - Enable DFS channels for assisted DFS
+	 *
+	 * Enables DFS channels for AP assisted P2P DFS operations when the
+	 * underlying driver provides assisted P2P DFS support.
+	 * By default: 0 (disabled)
+	 */
+	bool p2p_assisted_dfs_chan_enable;
 
 	struct wpabuf *wps_vendor_ext_m1;
 
@@ -1820,6 +1834,21 @@ struct wpa_config {
 	enum wpas_rsn_overriding rsn_overriding;
 
 #ifdef CONFIG_PASN
+	/**
+	 * pasn_groups - Preference list of enabled groups for PASN
+	 *
+	 * As per IEEE Std 802.11-2024, 12.13.1, both STAs must have at least
+	 * one cyclic group in common from the dot11RSNAConfigDLCGroupTable for
+	 * ephemeral key exchange. For interoperability, a STA shall support
+	 * group 19 (ECC group defined over a 256-bit prime order field), which
+	 * is used as the default if this parameter is not set. Only suitable
+	 * ECC groups (e.g., 19, 20, 21) are accepted.
+	 *
+	 * If a per-network parameter is configured, it is used. If not, this
+	 * global parameter is used. If neither is set, group 19 is used.
+	 */
+	int *pasn_groups;
+
 #ifdef CONFIG_TESTING_OPTIONS
 	/*
 	 * Normally, KDK should be derived if and only if both sides support
@@ -1843,9 +1872,9 @@ struct wpa_config {
 	}  mld_connect_band_pref;
 
 	u8 mld_connect_bssid_pref[ETH_ALEN];
+#endif /* CONFIG_TESTING_OPTIONS */
 
 	int mld_force_single_link;
-#endif /* CONFIG_TESTING_OPTIONS */
 
 	/* Cipher version type */
 	int dik_cipher;
@@ -1892,15 +1921,76 @@ struct wpa_config {
 	 * bit 3: Wi-Fi 7
 	 */
 	struct wpabuf *wfa_gen_capa_supp;
+#ifdef CONFIG_WFA
+	/**
+	 * wfa_gen_capa_attrs: Raw attribute stream for the WFA Capabilities IE
+	 *
+	 * Hex-encoded byte stream that, when set, replaces the auto-built
+	 * Generational Capabilities Indication attribute. The bytes are
+	 * inserted verbatim into the Wi-Fi Alliance Capabilities element
+	 * after the Capabilities Length field. Intended for testing scenarios
+	 * that exercise arbitrary attributes around the GCI attribute.
+	 */
+	struct wpabuf *wfa_gen_capa_attrs;
 
 	/**
-	 * wfa_gen_capa_cert: Certified Generations (hexdump of a bit field)
+	 * wfa_capa_capab: Capabilities field of the WFA Capabilities frame
 	 *
-	 * This has the same format as wfa_gen_capa_supp. This is an optional
-	 * field, but if included, shall have the same length as
-	 * wfa_gen_capa_supp.
+	 * Hex-encoded bit field that, when set, replaces the Capabilities
+	 * field of the Wi-Fi Alliance Capabilities frame sent in a protected
+	 * Action frame (wfa_gen_capa=1). Intended for testing scenarios that
+	 * need bits which this implementation does not know about.
 	 */
-	struct wpabuf *wfa_gen_capa_cert;
+	struct wpabuf *wfa_capa_capab;
+
+	/**
+	 * wfa_capa_frame_len: Target length of the WFA Capabilities frame
+	 *
+	 * Pad the Wi-Fi Alliance Capabilities frame sent in a protected Action
+	 * frame up to this total length in octets, counted from the MAC
+	 * header, with Vendor Specific attributes. 0 = no padding (default).
+	 * The protection overhead (encryption header and MIC) is not counted.
+	 */
+	unsigned int wfa_capa_frame_len;
+
+	/**
+	 * uhr_capa: Add the UHR Capabilities element to Association Requests
+	 *
+	 * When set to 1, a UHR Capabilities element with all capability bits
+	 * set to 0 is added to the (Re)Association Request frame. Intended for
+	 * testing scenarios that require the element to be present while the
+	 * driver does not support UHR (IEEE 802.11bn).
+	 */
+	int uhr_capa;
+#endif /* CONFIG_WFA */
+	/**
+	 * disable_op_classes_80_80_mhz - Disable advertisement of 80+80 MHz
+	 * channel capabilities in the Supported Operating Classes element
+	 *
+	 * By default, %wpa_supplicant tries to advertise 80+80 MHz channel
+	 * capabilities in the Supported Operating Classes element if the driver
+	 * supports this.
+	*/
+	bool disable_op_classes_80_80_mhz;
+
+	/* Indicates the types of PASN supported for Proximity Ranging */
+	int pr_pasn_type;
+
+	/* Indicates the preferred Proximity Ranging Role
+	 * 0: Prefer ranging initiator role (default)
+	 * 1: Prefer ranging responder role
+	 */
+	int pr_preferred_role;
+
+	/**
+	 * security_profiles - Enable support for security profiles
+	 *
+	 * IEEE P802.11bn/D2.0 defines a new mechanism for negotiating RSN
+	 * parameters using a Security Profile element. Support for that
+	 * functionality can be enabled (if supported by the driver and the
+	 * target AP) using this parameter.
+	 */
+	bool security_profiles;
 };
 
 
@@ -1965,7 +2055,8 @@ void wpa_config_debug_dump_networks(struct wpa_config *config);
 
 
 /* Prototypes for common functions from config.c */
-int wpa_config_process_global(struct wpa_config *config, char *pos, int line);
+int wpa_config_process_global(struct wpa_config *config, char *pos, int line,
+			      bool show_details);
 
 int wpa_config_get_num_global_field_names(void);
 
@@ -1979,6 +2070,7 @@ const char * wpa_config_get_global_field_name(unsigned int i, int *no_var);
  * configuration file)
  * @cfgp: Pointer to previously allocated configuration data or %NULL if none
  * @ro: Whether to mark networks from this configuration as read-only
+ * @show_details: Whether to show parsing errors and other details in debug log
  * Returns: Pointer to allocated configuration data or %NULL on failure
  *
  * This function reads configuration data, parses its contents, and allocates
@@ -1988,7 +2080,7 @@ const char * wpa_config_get_global_field_name(unsigned int i, int *no_var);
  * Each configuration backend needs to implement this function.
  */
 struct wpa_config * wpa_config_read(const char *name, struct wpa_config *cfgp,
-				    bool ro);
+				    bool ro, bool show_details);
 
 /**
  * wpa_config_write - Write or update configuration data

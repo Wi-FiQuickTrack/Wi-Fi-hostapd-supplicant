@@ -27,7 +27,7 @@ def check_pasn_capab(dev):
     if "PASN" not in dev.get_capability("auth_alg"):
         raise HwsimSkip("PASN not supported")
 
-def pasn_ap_params(akmp="PASN", cipher="CCMP", group="19"):
+def pasn_ap_params(akmp="PASN", cipher="CCMP", group="19", rsno=False):
     params = {"ssid": "test-wpa2-pasn",
               "wpa_passphrase": "12345678",
               "wpa": "2",
@@ -35,6 +35,11 @@ def pasn_ap_params(akmp="PASN", cipher="CCMP", group="19"):
               "wpa_key_mgmt": "WPA-PSK " + akmp,
               "rsn_pairwise": cipher,
               "pasn_groups" : group}
+
+    if rsno:
+        params['rsn_override_key_mgmt'] = akmp + ' SAE-EXT-KEY'
+        params['rsn_override_pairwise'] = 'CCMP GCMP-256'
+        params['rsn_override_mfp'] = '2'
 
     return params
 
@@ -171,6 +176,19 @@ def test_pasn_gcmp_256(dev, apdev):
 
     check_pasn_akmp_cipher(dev[0], hapd, "PASN", "GCMP-256")
 
+def test_pasn_ccmp_ap_rsno(dev, apdev):
+    """PASN authentication with WPA2/CCMP AP that enables RSNO"""
+    check_pasn_capab(dev[0])
+
+    params = pasn_ap_params("PASN", "CCMP", "19", rsno=True)
+    hapd = start_pasn_ap(apdev[0], params)
+
+    try:
+        dev[0].set("rsn_overriding", "1")
+        check_pasn_akmp_cipher(dev[0], hapd, "PASN", "CCMP")
+    finally:
+        dev[0].set("rsn_overriding", "0")
+
 @remote_compatible
 def test_pasn_group_mismatch(dev, apdev):
     """PASN authentication with WPA2/CCMP AP with group mismatch"""
@@ -179,7 +197,15 @@ def test_pasn_group_mismatch(dev, apdev):
     params = pasn_ap_params("PASN", "CCMP", "20")
     hapd = start_pasn_ap(apdev[0], params)
 
-    check_pasn_akmp_cipher(dev[0], hapd, "PASN", "CCMP", status=77)
+    # Restrict the station to group 19 only so that when the AP rejects it
+    # (AP supports group 20 only), there is no fallback group to retry with.
+    # The final PASN-AUTH-STATUS reports status=1 (failure after retry
+    # exhaustion) rather than the AP's status=77 rejection code.
+    dev[0].set("pasn_groups", "19")
+    try:
+        check_pasn_akmp_cipher(dev[0], hapd, "PASN", "CCMP", status=1)
+    finally:
+        dev[0].set("pasn_groups", "")
 
 @remote_compatible
 def test_pasn_channel_mismatch(dev, apdev):
@@ -487,6 +513,63 @@ def test_pasn_sae(dev, apdev):
 
         dev[0].set_network_quoted(0, "psk", "12345678787")
         check_pasn_akmp_cipher(dev[0], hapd, "SAE", "CCMP", status=1, nid="0")
+    finally:
+        dev[0].set("sae_pwe", "0")
+
+@remote_compatible
+def test_pasn_sae_ext_key(dev, apdev):
+    """PASN authentication with SAE-EXT-KEY AP with PMK derivation + PMKSA caching"""
+    run_pasn_sae_ext_key(dev, apdev, None)
+
+@remote_compatible
+def test_pasn_sae_ext_key_19(dev, apdev):
+    """PASN Authentication with SAE-EXT-KEY AKM (group 19)"""
+    run_pasn_sae_ext_key(dev, apdev, 19)
+
+@remote_compatible
+def test_pasn_sae_ext_key_20(dev, apdev):
+    """PASN Authentication with SAE-EXT-KEY AKM (group 20)"""
+    run_pasn_sae_ext_key(dev, apdev, 20)
+
+@remote_compatible
+def test_pasn_sae_ext_key_21(dev, apdev):
+    """PASN Authentication with SAE-EXT-KEY AKM (group 21)"""
+    run_pasn_sae_ext_key(dev, apdev, 21)
+
+def run_pasn_sae_ext_key(dev, apdev, group):
+    check_pasn_capab(dev[0])
+    check_sae_capab(dev[0])
+
+    params = hostapd.wpa2_params(ssid="test-pasn-sae",
+                                 passphrase="12345678")
+    params['wpa_key_mgmt'] = 'SAE SAE-EXT-KEY PASN'
+    params['sae_pwe'] = "2"
+    if group:
+        params['pasn_groups'] = "19 20 21"
+        params['sae_groups'] = "19 20 21"
+    else:
+        group = "19"
+    hapd = start_pasn_ap(apdev[0], params)
+
+    try:
+        dev[0].set("sae_pwe", "2")
+        dev[0].connect("test-pasn-sae", psk="12345678", key_mgmt="SAE-EXT-KEY",
+                       scan_freq="2412", only_add_network=True)
+
+        # first test with a valid PSK
+        check_pasn_akmp_cipher(dev[0], hapd, "SAE-EXT-KEY", "CCMP", group=group,
+                               nid="0")
+
+        # And now with PMKSA caching
+        check_pasn_akmp_cipher(dev[0], hapd, "SAE-EXT-KEY", "CCMP", group=group)
+
+        # And now with a wrong passphrase
+        if "FAIL" in dev[0].request("PMKSA_FLUSH"):
+            raise Exception("PMKSA_FLUSH failed")
+
+        dev[0].set_network_quoted(0, "psk", "12345678787")
+        check_pasn_akmp_cipher(dev[0], hapd, "SAE-EXT-KEY", "CCMP", group=group,
+                               status=1, nid="0")
     finally:
         dev[0].set("sae_pwe", "0")
 
@@ -930,15 +1013,30 @@ def test_pasn_kdk_derivation(dev, apdev):
 
 def test_pasn_sae_kdk_secure_ltf(dev, apdev):
     """Station authentication with SAE AP with KDK derivation during connection based on Secure LTF support"""
+    run_pasn_sae_kdk_secure_ltf(dev, apdev, True, True)
+
+def test_pasn_sae_kdk_secure_ltf_ap(dev, apdev):
+    """Station authentication with SAE AP with Secure LTF support only on AP"""
+    run_pasn_sae_kdk_secure_ltf(dev, apdev, True, False)
+
+def test_pasn_sae_kdk_secure_ltf_sta(dev, apdev):
+    """Station authentication with SAE AP with Secure LTF support only on STA"""
+    run_pasn_sae_kdk_secure_ltf(dev, apdev, False, True)
+
+def run_pasn_sae_kdk_secure_ltf(dev, apdev, ap_secure_ltf, sta_secure_ltf):
     params = hostapd.wpa2_params(ssid="test-sae",
                                  passphrase="12345678")
     params['wpa_key_mgmt'] = 'SAE'
     params['sae_pwe'] = "2"
-    params['driver_params'] = "secure_ltf=1"
+    if ap_secure_ltf:
+        params['driver_params'] = "secure_ltf=1"
     hapd = start_pasn_ap(apdev[0], params)
 
     wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
-    wpas.interface_add("wlan5", drv_params="secure_ltf=1")
+    if sta_secure_ltf:
+        wpas.interface_add("wlan5", drv_params="secure_ltf=1")
+    else:
+        wpas.interface_add("wlan5")
     check_pasn_capab(wpas)
     check_sae_capab(wpas)
 
@@ -948,7 +1046,8 @@ def test_pasn_sae_kdk_secure_ltf(dev, apdev):
         wpas.connect("test-sae", psk="12345678", key_mgmt="SAE",
                      scan_freq="2412")
 
-        check_pasn_ptk(wpas, hapd, "CCMP", clear_keys=False, require_kdk=True)
+        check_pasn_ptk(wpas, hapd, "CCMP", clear_keys=False,
+                       require_kdk=ap_secure_ltf and sta_secure_ltf)
     finally:
         wpas.set("sae_pwe", "0")
 
@@ -1048,7 +1147,7 @@ def test_pasn_sae_driver(dev, apdev):
 
     try:
         dev[0].set("sae_pwe", "2")
-        cmd = f"PASN_DRIVER auth {bssid} 02:11:22:33:44:55 {bssid2}"
+        cmd = f"PASN_DRIVER auth bssid={bssid} bssid=02:11:22:33:44:55 bssid={bssid2}"
         if "OK" not in dev[0].request(cmd):
             raise Exception("PASN_DRIVER failed")
 
@@ -1068,6 +1167,10 @@ def test_pasn_sae_driver(dev, apdev):
         time.sleep(1)
         dev[0].dump_monitor()
 
+        cmd2 = f"PASN_DRIVER del bssid={bssid} bssid={bssid2}"
+        if "OK" not in dev[0].request(cmd2):
+            raise Exception("PASN_DRIVER failed")
+
         if "OK" not in dev[0].request(cmd):
             raise Exception("PASN_DRIVER failed")
 
@@ -1084,3 +1187,317 @@ def test_pasn_sae_driver(dev, apdev):
             raise Exception("Unexpected event 2b contents: " + ev)
     finally:
         dev[0].set("sae_pwe", "0")
+
+def test_pasn_sae_driver_params(dev, apdev):
+    """PASN authentication using driver event as trigger"""
+    check_pasn_capab(dev[0])
+    check_sae_capab(dev[0])
+
+    params = hostapd.wpa2_params(ssid="test-pasn-sae",
+                                 passphrase="12345678")
+    params['ieee80211w'] = "2"
+    params['wpa_key_mgmt'] = 'SAE SAE-EXT-KEY PASN'
+    params['sae_pwe'] = "2"
+    hapd = start_pasn_ap(apdev[0], params)
+    bssid = hapd.own_addr()
+
+    params = hostapd.wpa2_params(ssid="test-pasn-sae-2",
+                                 passphrase="12345678")
+    params['wpa_key_mgmt'] = 'SAE PASN'
+    params['sae_pwe'] = "2"
+    hapd2 = start_pasn_ap(apdev[1], params)
+    bssid2 = hapd2.own_addr()
+
+    dev[0].scan_for_bss(bssid, freq=2412)
+    dev[0].scan_for_bss(bssid2, freq=2412)
+
+
+    try:
+        dev[0].set("sae_pwe", "2")
+        cmd = f"PASN_DRIVER auth bssid={bssid} akmp=SAE cipher=CCMP password=12345678"
+
+        cmd += " " + f"bssid={bssid2} akmp=SAE cipher=CCMP password=12345678"
+
+        if "OK" not in dev[0].request(cmd):
+            raise Exception("PASN_DRIVER failed")
+
+        ev = dev[0].wait_event(["PASN-AUTH-STATUS"], timeout=10)
+        if ev is None:
+            raise Exception("No PASN-AUTH-STATUS event (1)")
+        if f"{bssid} akmp=SAE, status=0" not in ev:
+            raise Exception("Unexpected event 1 contents: " + ev)
+
+        ev = dev[0].wait_event(["PASN-AUTH-STATUS"], timeout=10)
+        if ev is None:
+            raise Exception("No PASN-AUTH-STATUS event (2)")
+        if f"{bssid2} akmp=SAE, status=0" not in ev:
+            raise Exception("Unexpected event 2 contents: " + ev)
+
+        hapd2.disable()
+        time.sleep(1)
+        dev[0].dump_monitor()
+
+        cmd2 = f"PASN_DRIVER del bssid={bssid} bssid={bssid2}"
+        if "OK" not in dev[0].request(cmd2):
+            raise Exception("PASN_DRIVER failed")
+
+        if "OK" not in dev[0].request(cmd):
+            raise Exception("PASN_DRIVER failed")
+
+        ev = dev[0].wait_event(["PASN-AUTH-STATUS"], timeout=10)
+        if ev is None:
+            raise Exception("No PASN-AUTH-STATUS event (1b)")
+        if f"{bssid} akmp=SAE, status=0" not in ev:
+            raise Exception("Unexpected event 1b contents: " + ev)
+
+        ev = dev[0].wait_event(["PASN-AUTH-STATUS"], timeout=10)
+        if ev is None:
+            raise Exception("No PASN-AUTH-STATUS event (2b)")
+        if f"{bssid2} akmp=SAE, status=1" not in ev:
+            raise Exception("Unexpected event 2b contents: " + ev)
+
+    finally:
+        dev[0].set("sae_pwe", "0")
+
+@remote_compatible
+def test_pasn_driver_comeback(dev, apdev, params):
+    """PASN authentication with comeback flow"""
+    check_pasn_capab(dev[0])
+
+    params = pasn_ap_params("PASN", "CCMP", "19")
+    params['sae_anti_clogging_threshold'] = '0'
+    hapd = hostapd.add_ap(apdev[0], params)
+    bssid = hapd.own_addr()
+
+    dev[0].scan(type="ONLY", freq=2412)
+    cmd = "PASN_DRIVER auth bssid=%s akmp=PASN cipher=CCMP group=19" % bssid
+
+    resp = dev[0].request(cmd)
+    if "OK" not in resp:
+        raise Exception("Failed to start PASN authentication")
+
+    ev = dev[0].wait_event(["PASN-AUTH-STATUS"], 3)
+    if not ev:
+        raise Exception("PASN: PASN-AUTH-STATUS not seen")
+
+    if bssid + " akmp=PASN, status=30 comeback_after=" not in ev:
+        raise Exception("PASN: unexpected status")
+
+    comeback = re.split("comeback=", ev)[1]
+
+    cmd = "PASN_DRIVER auth bssid=%s akmp=PASN cipher=CCMP group=19 comeback=%s" % \
+            (bssid, comeback)
+
+    resp = dev[0].request(cmd)
+    if "OK" not in resp:
+        raise Exception("Failed to start PASN authentication")
+
+    ev = dev[0].wait_event(["PASN-AUTH-STATUS"], 3)
+    if not ev:
+        raise Exception("PASN: PASN-AUTH-STATUS not seen")
+
+    if bssid + " akmp=PASN, status=0" not in ev:
+        raise Exception("PASN: unexpected status with comeback token")
+
+    check_pasn_ptk(dev[0], hapd, "CCMP")
+
+def test_pasn_sae_driver_comeback_0(dev, apdev):
+    """PASN authentication using driver event as trigger"""
+    check_pasn_capab(dev[0])
+    check_sae_capab(dev[0])
+
+    params = hostapd.wpa2_params(ssid="test-pasn-sae",
+                                 passphrase="12345678")
+    params['wpa_key_mgmt'] = 'SAE SAE-EXT-KEY PASN'
+    params['sae_pwe'] = "2"
+    params['anti_clogging_threshold'] = '0'
+    params['pasn_comeback_after'] = '0'
+
+    hapd = start_pasn_ap(apdev[0], params)
+    bssid = hapd.own_addr()
+
+
+    dev[0].scan_for_bss(bssid, freq=2412)
+
+
+    try:
+        dev[0].set("sae_groups", "19")
+        dev[0].set("sae_pwe", "2")
+
+        cmd = f"PASN_DRIVER auth bssid={bssid} akmp=SAE cipher=CCMP password=12345678"
+
+        if "OK" not in dev[0].request(cmd):
+            raise Exception("PASN_DRIVER failed")
+
+        ev = dev[0].wait_event(["PASN-AUTH-STATUS"], timeout=10)
+        if ev is None:
+            raise Exception("No PASN-AUTH-STATUS event (1)")
+        if f"{bssid} akmp=SAE, status=0" not in ev:
+            raise Exception("Unexpected event 1 contents: " + ev)
+
+    finally:
+        dev[0].set("sae_pwe", "0")
+
+def check_pasn_sta_groups(dev, hapd, akmp="PASN", cipher="CCMP",
+                          expected_status=0):
+    """Trigger PASN via PASN_DRIVER and verify result"""
+    dev.flush_scan_cache()
+    dev.scan(type="ONLY", freq=2412)
+    bssid = hapd.own_addr()
+
+    cmd = "PASN_DRIVER auth bssid=%s akmp=%s cipher=%s" % (bssid, akmp, cipher)
+    resp = dev.request(cmd)
+    if "OK" not in resp:
+        raise Exception("Failed to start PASN authentication")
+
+    ev = dev.wait_event(["PASN-AUTH-STATUS"], 10)
+    if not ev:
+        raise Exception("PASN: PASN-AUTH-STATUS not seen")
+
+    if bssid + " akmp=" + akmp + ", status=" + str(expected_status) not in ev:
+        raise Exception("PASN: unexpected status: " + ev)
+
+    if expected_status == 0:
+        time.sleep(0.1)
+        check_pasn_ptk(dev, hapd, cipher)
+
+def run_pasn_sta_group(dev, apdev, group):
+    check_pasn_capab(dev[0])
+
+    params = pasn_ap_params("PASN", "CCMP", "19 20 21")
+    hapd = start_pasn_ap(apdev[0], params)
+
+    dev[0].set("pasn_groups", str(group))
+    try:
+        check_pasn_sta_groups(dev[0], hapd)
+    finally:
+        dev[0].set("pasn_groups", "")
+
+@remote_compatible
+def test_pasn_sta_groups_20(dev, apdev):
+    """PASN authentication with station pasn_groups configured to group 20"""
+    run_pasn_sta_group(dev, apdev, 20)
+
+@remote_compatible
+def test_pasn_sta_groups_21(dev, apdev):
+    """PASN authentication with station pasn_groups configured to group 21"""
+    run_pasn_sta_group(dev, apdev, 21)
+
+@remote_compatible
+def test_pasn_sta_groups_skip_unsuitable(dev, apdev):
+    """PASN authentication: station skips unsuitable group and uses next valid one"""
+    # Group 1 (MODP-768) is not a suitable ECC group; wpas_pasn_get_group()
+    # skips it and uses group 20 from the list.
+    run_pasn_sta_group(dev, apdev, "1 20")
+
+@remote_compatible
+def test_pasn_sta_groups_all_unsuitable(dev, apdev):
+    """PASN authentication: all configured groups unsuitable, authentication fails"""
+    check_pasn_capab(dev[0])
+
+    params = pasn_ap_params("PASN", "CCMP", "19")
+    hapd = start_pasn_ap(apdev[0], params)
+
+    # Groups 1 and 2 are not suitable ECC groups. When the user explicitly
+    # configures only unsuitable groups, wpas_pasn_get_group() returns
+    # failure without any fallback to default groups.
+    dev[0].set("pasn_groups", "1 2")
+    try:
+        dev[0].flush_scan_cache()
+        dev[0].scan(type="ONLY", freq=2412)
+        bssid = hapd.own_addr()
+
+        cmd = "PASN_DRIVER auth bssid=%s akmp=PASN cipher=CCMP" % bssid
+        resp = dev[0].request(cmd)
+        if "OK" not in resp:
+            raise Exception("Failed to queue PASN authentication")
+
+        # Authentication fails before any frame exchange (no suitable group
+        # found), so no PASN-AUTH-STATUS event is expected.
+        ev = dev[0].wait_event(["PASN-AUTH-STATUS"], 2)
+        if ev:
+            raise Exception("Unexpected PASN-AUTH-STATUS event: " + ev)
+    finally:
+        dev[0].set("pasn_groups", "")
+
+@remote_compatible
+def test_pasn_group_negotiation_success(dev, apdev):
+    """PASN group negotiation: AP rejects group 19, station retries with group 20 and succeeds"""
+    check_pasn_capab(dev[0])
+
+    # AP supports only groups 20 and 21, not 19.
+    # Station uses default groups {19, 20, 21}: tries 19 first, AP rejects
+    # (advertises {20, 21}), station retries with 20 and succeeds.
+    params = pasn_ap_params("PASN", "CCMP", "20 21")
+    hapd = start_pasn_ap(apdev[0], params)
+
+    check_pasn_sta_groups(dev[0], hapd)
+
+@remote_compatible
+def test_pasn_group_negotiation_downgrade_attack(dev, apdev):
+    """PASN group negotiation: downgrade attack - rejected group reappears in success frame"""
+    check_pasn_capab(dev[0])
+
+    # AP actually supports groups 19, 20, and 21.
+    # Inject a reduced group list {20, 21} into the rejection frame to simulate
+    # a downgrade attack: the attacker removes group 19 from the rejection
+    # frame's Supported Groups element, forcing the station to use group 20.
+    params = pasn_ap_params("PASN", "CCMP", "19 20 21")
+    params['pasn_test_groups'] = "20 21"
+    hapd = start_pasn_ap(apdev[0], params)
+
+    # Station tries group 19, receives rejection frame with injected {20, 21}
+    # (group 19 absent), retries with 20. The success frame (MIC-protected)
+    # carries the real supported groups {19, 20, 21}. The station detects that
+    # the previously rejected group 19 reappears and aborts.
+    check_pasn_sta_groups(dev[0], hapd, expected_status=1)
+
+def run_pasn_ltf_keyseed_required(apdev, ap_secure_ltf, sta_secure_ltf,
+                                  expected_status):
+    params = pasn_ap_params("PASN", "CCMP", "19")
+    if ap_secure_ltf:
+        params['driver_params'] = "secure_ltf=1"
+    hapd = start_pasn_ap(apdev[0], params)
+
+    wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+    if sta_secure_ltf:
+        wpas.interface_add("wlan5", drv_params="secure_ltf=1")
+    else:
+        wpas.interface_add("wlan5")
+    check_pasn_capab(wpas)
+
+    wpas.flush_scan_cache()
+    wpas.scan(type="ONLY", freq=2412)
+    bssid = hapd.own_addr()
+
+    cmd = "PASN_DRIVER auth bssid=%s akmp=PASN cipher=CCMP ltf_keyseed_required" % bssid
+    resp = wpas.request(cmd)
+    if "OK" not in resp:
+        raise Exception("Failed to queue PASN authentication")
+
+    ev = wpas.wait_event(["PASN-AUTH-STATUS"], timeout=10)
+    if ev is None:
+        raise Exception("No PASN-AUTH-STATUS event received")
+    if bssid.upper() not in ev.upper():
+        raise Exception("Unexpected BSSID in PASN-AUTH-STATUS: " + ev)
+    if "status=%d" % expected_status not in ev:
+        raise Exception("Unexpected status in PASN-AUTH-STATUS (expected %d): %s" %
+                        (expected_status, ev))
+
+def test_pasn_ltf_keyseed_required_success(dev, apdev):
+    """PASN: ltf_keyseed_required succeeds when both sides support Secure LTF"""
+    run_pasn_ltf_keyseed_required(apdev,
+                                  ap_secure_ltf=True, sta_secure_ltf=True,
+                                  expected_status=0)
+
+def test_pasn_ltf_keyseed_required_no_sta_secure_ltf(dev, apdev):
+    """PASN: ltf_keyseed_required fails when local device lacks Secure LTF"""
+    run_pasn_ltf_keyseed_required(apdev,
+                                  ap_secure_ltf=True, sta_secure_ltf=False,
+                                  expected_status=1)
+
+def test_pasn_ltf_keyseed_required_no_ap_secure_ltf(dev, apdev):
+    """PASN: ltf_keyseed_required fails when peer AP lacks Secure LTF"""
+    run_pasn_ltf_keyseed_required(apdev,
+                                  ap_secure_ltf=False, sta_secure_ltf=True,
+                                  expected_status=1)

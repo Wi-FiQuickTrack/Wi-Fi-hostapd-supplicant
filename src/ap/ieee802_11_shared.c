@@ -18,6 +18,7 @@
 #include "ap_drv_ops.h"
 #include "wpa_auth.h"
 #include "dpp_hostapd.h"
+#include "robust_av.h"
 #include "ieee802_11.h"
 #include "common/wpa_ctrl.h"
 
@@ -399,6 +400,10 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
 			/* Bit 13 - Collocated Interference Reporting */
 			*pos |= 0x20;
 		}
+		if (hapd->iface->conf->civic)
+			*pos |= 0x40; /* Bit 14 - Civic Location */
+		if (hapd->iface->conf->lci)
+			*pos |= 0x80; /* Bit 15 - Geospatial Location */
 		break;
 	case 2: /* Bits 16-23 */
 		if (hapd->conf->wnm_sleep_mode)
@@ -495,6 +500,8 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
 #endif /* CONFIG_SAE_PK */
 		break;
 	case 12: /* Bits 96-103 */
+		if (hapd->iconf->i2r_lmr_policy)
+			*pos |= 0x02; /* Bit 97 - I2R LMR Feedback Policy */
 		if (hapd->iconf->peer_to_peer_twt)
 			*pos |= 0x10; /* Bit 100 - Peer to Peer TWT */
 		if (hapd->conf->known_sta_identification)
@@ -543,11 +550,29 @@ u8 * hostapd_eid_ext_capab(struct hostapd_data *hapd, u8 *eid,
 
 #ifdef CONFIG_WFA
 	if (hapd->iconf->ext_capa_extend) {
-		/* Set all reserved bits from 106 to 2039 bit */
+		/* 802.11bn 2.0 and mf 3.0 */
+		/* bits 4-6, 35, 41-43, 76, 108, 111-113 */
+		/* Set all reserved bits from 121 to 2039 bit */
+		/* 802.11-2024 */
+		/* bits 4-6, 35, 41-43, 76, 103, 106-109 */
+		/* Set all reserved bits from 111 to 2039 bit */
 		len = 0xff;
-		eid[1 + 13] |= 0xfc; /* bit 106 - 111 */
-		for (int j = 14; j <= 0xff; j++)
-			eid[1 + j] = 0xff;
+		eid[2 + 0] |= 0x70; /* bit 4-6 */
+		eid[2 + 4] |= 0x08; /* bit 35 */
+		eid[2 + 5] |= 0x0e; /* bit 41-43 */
+		eid[2 + 9] |= 0x10; /* bit 76 */
+#if 0
+		eid[2 + 13] |= 0x90; /* bit 108, 111 */
+		eid[2 + 14] |= 0x03; /* bit 112, 113 */
+		eid[2 + 15] |= 0xfe; /* bit 121 - 127 */
+		for (int j = 16; j < len; j++)
+			eid[2 + j] = 0xff;
+#else
+		eid[2 + 12] |= 0x80; /* bit 103 */
+		eid[2 + 13] |= 0xbc; /* bit 106 - 109, 111 */
+		for (int j = 14; j < len; j++)
+			eid[2 + j] = 0xff;
+#endif
 		eid[1] = len;
 	}
 #endif
@@ -1147,11 +1172,12 @@ int get_tx_parameters(struct sta_info *sta, int ap_max_chanwidth,
 #endif /* CONFIG_OCV */
 
 
-u8 * hostapd_eid_rsnxe(struct hostapd_data *hapd, u8 *eid, size_t len)
+u8 * hostapd_eid_rsnxe(struct hostapd_data *hapd, u8 *eid, size_t len,
+		       u64 capab_mask)
 {
 	u8 *pos = eid;
 	bool sae_pk = false;
-	u32 capab = 0, tmp;
+	u64 capab = 0, tmp;
 	size_t flen;
 
 	if (!(hapd->conf->wpa & WPA_PROTO_RSN))
@@ -1178,13 +1204,44 @@ u8 * hostapd_eid_rsnxe(struct hostapd_data *hapd, u8 *eid, size_t len)
 		capab |= BIT(WLAN_RSNX_CAPAB_SECURE_LTF);
 	if (hapd->iface->drv_flags2 & WPA_DRIVER_FLAGS2_SEC_RTT_AP)
 		capab |= BIT(WLAN_RSNX_CAPAB_SECURE_RTT);
-	if (hapd->iface->drv_flags2 & WPA_DRIVER_FLAGS2_PROT_RANGE_NEG_AP)
-		capab |= BIT(WLAN_RSNX_CAPAB_URNM_MFPR);
+	if (hapd->iface->drv_flags2 & WPA_DRIVER_FLAGS2_PROT_RANGE_NEG_AP) {
+		if (hapd->conf->urnm_mfpr != 0)
+			capab |= BIT(WLAN_RSNX_CAPAB_URNM_MFPR);
+		if (hapd->conf->urnm_mfpr_x20 == 1)
+			capab |= BIT(WLAN_RSNX_CAPAB_URNM_MFPR_X20);
+	}
 	if (hapd->conf->ssid_protection)
 		capab |= BIT(WLAN_RSNX_CAPAB_SSID_PROTECTION);
 	if ((hapd->iface->drv_flags2 & WPA_DRIVER_FLAGS2_SPP_AMSDU) &&
 	    hapd->conf->spp_amsdu)
 		capab |= BIT(WLAN_RSNX_CAPAB_SPP_A_MSDU);
+#ifdef CONFIG_ENC_ASSOC
+	/* Per IEEE 802.11bi/D4.0, 12.16.7 (PMKSA caching privacy)
+	 * a STA that sets the PMKSA Caching Privacy Support
+	 * field in the RSNXE to 1 shall set the (Re)Association
+	 * Frame Encryption Support field in the RSNXE to 1.
+	 */
+	if (((hapd->iface->drv_flags2 &
+	      WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION)
+#ifdef CONFIG_WFA
+	     || hapd->conf->wfa_ignore_assoc_enc_drv_capa
+#endif /* CONFIG_WFA */
+	     ) &&
+	    (hapd->conf->assoc_frame_encryption ||
+	    hapd->conf->pmksa_caching_privacy))
+		capab |= BIT(WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION);
+	if ((hapd->conf->wpa_key_mgmt |
+	     hostapd_config_sp_key_mgmt(hapd->conf)) & WPA_KEY_MGMT_EPPKE)
+		capab |= BIT(WLAN_RSNX_CAPAB_KEK_IN_PASN);
+	if (hapd->conf->pmksa_caching_privacy)
+		capab |= BIT(WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY);
+	if (hapd->conf->eap_using_authentication_frames)
+		capab |= BIT(WLAN_RSNX_CAPAB_802_1X_IN_AUTH_FRAMES);
+	if (hapd->conf->eppke_unauth)
+		capab |= BIT_ULL(WLAN_RSNX_CAPAB_UNAUTH_EPPKE);
+#endif /* CONFIG_ENC_ASSOC */
+
+	capab &= capab_mask;
 
 	if (!capab)
 		return eid; /* no supported extended RSN capabilities */
@@ -1206,6 +1263,186 @@ u8 * hostapd_eid_rsnxe(struct hostapd_data *hapd, u8 *eid, size_t len)
 		capab >>= 8;
 	}
 
+	return pos;
+}
+
+
+static int get_max_security_profile(const int *profiles)
+{
+	int i, max_profile = -1;
+
+	for (i = 0; profiles && profiles[i] >= 0; i++) {
+		if (profiles[i] > max_profile)
+			max_profile = profiles[i];
+	}
+
+	return max_profile;
+}
+
+
+/*
+ * hostapd_security_profile_len - Calculate length of Security Profile element
+ *
+ * Returns the total length of the element (including EID and Length fields),
+ * or 0 if no profiles are configured.
+ */
+size_t hostapd_security_profile_len(struct hostapd_data *hapd)
+{
+	int max_profile;
+	size_t bitmap_len, ext_rsn_capab_len = 0;
+	u8 rsnxe_buf[2 + sizeof(u64)];
+	u8 *rsnxe_end;
+
+#ifdef CONFIG_TESTING_OPTIONS
+	if (hapd->conf->security_profile_override)
+		return wpabuf_len(hapd->conf->security_profile_override);
+#endif /* CONFIG_TESTING_OPTIONS */
+
+	max_profile = get_max_security_profile(hapd->conf->security_profiles);
+	if (max_profile < 0)
+		return 0;
+
+	/* Bitmap size: ceil((max_profile + 1) / 8) */
+	bitmap_len = max_profile / 8 + 1;
+
+	rsnxe_end = hostapd_eid_rsnxe(hapd, rsnxe_buf, sizeof(rsnxe_buf),
+				      ~0ULL);
+	if (rsnxe_end > rsnxe_buf + 2)
+		ext_rsn_capab_len = rsnxe_end - rsnxe_buf - 2;
+
+	/* At least one octet of the Extended RSN Capabilities field needs to
+	 * be included to allow the receiver to determine the end of this
+	 * variable length field. */
+	if (ext_rsn_capab_len == 0)
+		ext_rsn_capab_len = 1;
+
+	/*
+	 * IEEE P802.11bn/D2.0 format:
+	 * EID (1) + Length (1) + EID_Ext (1) + Reduced_RSN_Capab (1) +
+	 * Security_Profile_Indication (1) +
+	 * Security_Profile_Bitmap (bitmap_len) +
+	 * Ext_RSN_Capab (ext_rsn_capab_len)
+	 */
+	return 2 + 1 + 1 + 1 + bitmap_len + ext_rsn_capab_len;
+}
+
+
+/*
+ * hostapd_eid_security_profile - Build Security Profile element
+ *
+ * Writes the Security Profile element into @eid and returns a pointer past the
+ * last written byte.
+ */
+u8 * hostapd_eid_security_profile(struct hostapd_data *hapd, u8 *eid)
+{
+	u8 *pos = eid;
+	u8 *len_pos;
+	u8 reduced_rsn_capab = 0;
+	u8 ext_rsn_capab[16];
+	size_t ext_rsn_capab_len = 0;
+	u8 bitmap[16]; /* max 128 profiles */
+	size_t bitmap_len = 0;
+	int i, max_profile;
+	u8 rsnxe_buf[2 + sizeof(u64)];
+	u8 *rsnxe_end;
+
+#ifdef CONFIG_TESTING_OPTIONS
+	if (hapd->conf->security_profile_override) {
+		os_memcpy(eid,
+			  wpabuf_head(hapd->conf->security_profile_override),
+			  wpabuf_len(hapd->conf->security_profile_override));
+		eid += wpabuf_len(hapd->conf->security_profile_override);
+		return eid;
+	}
+#endif /* CONFIG_TESTING_OPTIONS */
+
+	max_profile = get_max_security_profile(hapd->conf->security_profiles);
+	if (max_profile < 0)
+		return eid;
+
+	/* Build bitmap */
+	bitmap_len = max_profile / 8 + 1;
+	if (bitmap_len > sizeof(bitmap)) {
+		wpa_printf(MSG_ERROR,
+			   "No room for Security Profile element bitmap");
+		return NULL;
+	}
+	os_memset(bitmap, 0, bitmap_len);
+	for (i = 0; hapd->conf->security_profiles[i] >= 0; i++) {
+		int p = hapd->conf->security_profiles[i];
+
+		if (p / 8 < (int) bitmap_len)
+			bitmap[p / 8] |= BIT(p % 8);
+	}
+
+	rsnxe_end = hostapd_eid_rsnxe(hapd, rsnxe_buf, sizeof(rsnxe_buf),
+				      ~0ULL);
+	if (rsnxe_end > rsnxe_buf + 2) {
+		ext_rsn_capab_len = rsnxe_end - rsnxe_buf - 2;
+		if (ext_rsn_capab_len > sizeof(ext_rsn_capab)) {
+			wpa_printf(MSG_ERROR,
+				   "No room for Security Profile element RSNX");
+			return NULL;
+		}
+		os_memcpy(ext_rsn_capab, rsnxe_buf + 2, ext_rsn_capab_len);
+	}
+
+	/* At least one octet of the Extended RSN Capabilities field needs to
+	 * be included to allow the receiver to determine the end of this
+	 * variable length field. */
+	if (ext_rsn_capab_len < 1) {
+		ext_rsn_capab_len = 1;
+		ext_rsn_capab[0] = 0;
+	}
+
+	/* If any configured profile mandates SAE-H2E, force the H2E bit */
+	for (i = 0; hapd->conf->security_profiles[i] >= 0; i++) {
+		int p = hapd->conf->security_profiles[i];
+
+		if (sec_prof_is_sae(p)) {
+			ext_rsn_capab[0] |= BIT(WLAN_RSNX_CAPAB_SAE_H2E);
+			break;
+		}
+	}
+
+	/* Build Reduced RSN Capabilities */
+	if (hapd->conf->extended_key_id &&
+	    (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_EXTENDED_KEY_ID))
+		reduced_rsn_capab |=
+			SEC_PROF_REDUCED_RSN_CAPA_EXT_KEY_ID;
+#ifdef CONFIG_OCV
+	if (hapd->conf->ocv &&
+	    (hapd->iface->drv_flags2 &
+	     (WPA_DRIVER_FLAGS2_AP_SME | WPA_DRIVER_FLAGS2_OCV)))
+		reduced_rsn_capab |= SEC_PROF_REDUCED_RSN_CAPA_OCVC;
+#endif /* CONFIG_OCV */
+
+	/* Write the element */
+	*pos++ = WLAN_EID_EXTENSION;
+	len_pos = pos++; /* Length field, filled later */
+	*pos++ = WLAN_EID_EXT_SECURITY_PROFILE;
+
+	/* Reduced RSN Capabilities */
+	*pos++ = reduced_rsn_capab;
+
+	/* Security Profile Indication:
+	 * B0-B3: Number of octets in Security Profile Bitmap
+	 * B4-B7: Number of Vendor Specific Security Profiles (0)
+	 */
+	*pos++ = (u8) bitmap_len & 0x0F;
+
+	/* Security Profile Bitmap */
+	os_memcpy(pos, bitmap, bitmap_len);
+	pos += bitmap_len;
+
+	/* Extended RSN Capabilities */
+	if (ext_rsn_capab_len > 0) {
+		os_memcpy(pos, ext_rsn_capab, ext_rsn_capab_len);
+		pos += ext_rsn_capab_len;
+	}
+
+	/* Fill length */
+	*len_pos = (u8) (pos - len_pos - 1);
 	return pos;
 }
 
@@ -1278,8 +1515,8 @@ struct sta_info * hostapd_ml_get_assoc_sta(struct hostapd_data *hapd,
 bool hostapd_get_ht_vht_twt_responder(struct hostapd_data *hapd)
 {
 	return hapd->iconf->ht_vht_twt_responder &&
-		((hapd->iconf->ieee80211n && !hapd->conf->disable_11n) ||
-		 (hapd->iconf->ieee80211ac && !hapd->conf->disable_11ac)) &&
+		(hostapd_is_ht_enabled(hapd) ||
+		 hostapd_is_vht_enabled(hapd)) &&
 		(hapd->iface->drv_flags2 &
 		 WPA_DRIVER_FLAGS2_HT_VHT_TWT_RESPONDER);
 }
@@ -1319,6 +1556,9 @@ void hostapd_wfa_capab(struct hostapd_data *hapd, struct sta_info *sta,
 	capab_len = *pos++;
 	if (capab_len > end - pos)
 		return;
+
+	hostapd_update_dscp_policy_capability(hapd, sta, pos, capab_len);
+
 	pos += capab_len; /* skip the Capabilities field */
 
 	/* Wi-Fi Alliance Capabilities attributes use a header that is similar
@@ -1345,3 +1585,44 @@ u8 * hostapd_wfa_element_extend(u8 *pos, u8 *len_pos)
 	return pos;
 }
 #endif
+u8 hostapd_eid_wfa_capab_len(struct hostapd_data *hapd)
+{
+	u8 buf[257], *pos = buf;
+
+	pos = hostapd_eid_wfa_capab(hapd, NULL, pos);
+	return pos - buf;
+}
+
+
+u8 * hostapd_eid_wfa_capab(struct hostapd_data *hapd, struct sta_info *sta,
+			   u8 *eid)
+{
+	u8 *len;
+	u8 capab = 0;
+
+#ifdef CONFIG_ROBUST_AV
+	if (hapd->conf->enable_dscp_policy_capa &&
+	    ap_pmf_enabled(hapd->conf) &&
+	    (!sta || (sta->flags & WLAN_STA_DSCP_POLICY)))
+		capab |= WFA_CAPA_QM_DSCP_POLICY | WFA_CAPA_QM_UNSOLIC_DSCP;
+#endif /* CONFIG_ROBUST_AV */
+
+	if (!capab)
+		return eid;
+
+	/* Wi-Fi Alliance Capabilities element */
+	*eid++ = WLAN_EID_VENDOR_SPECIFIC;
+	len = eid++;
+	WPA_PUT_BE24(eid, OUI_WFA);
+	eid += 3;
+	*eid++ = WFA_CAPA_OUI_TYPE;
+
+	*eid++ = 1; /* Capabilities Length */
+	*eid++ = capab; /* Capabilities */
+
+	/* Followed by optional Attributes */
+
+	*len = eid - len - 1;
+
+	return eid;
+}

@@ -23,6 +23,8 @@ struct multiple_bssid {
 
 struct neighbor_report {
 	u8 bssid[ETH_ALEN];
+	u8 mld_addr[ETH_ALEN];
+	u16 mld_links; /* may be zero if no link IDs were specified */
 	u32 bssid_info;
 	u8 regulatory_class;
 	u8 channel_number;
@@ -81,6 +83,8 @@ bool wnm_is_bss_excluded(struct wpa_supplicant *wpa_s, struct wpa_bss *bss);
 
 void wnm_btm_reset(struct wpa_supplicant *wpa_s);
 
+void wnm_sleep_mode_clear(struct wpa_supplicant *wpa_s);
+
 static inline bool wnm_active_bss_trans_mgmt(struct wpa_supplicant *wpa_s)
 {
 	return !!wpa_s->wnm_dialog_token;
@@ -111,6 +115,10 @@ static inline void wnm_btm_reset(struct wpa_supplicant *wpa_s)
 static inline bool wnm_active_bss_trans_mgmt(struct wpa_supplicant *wpa_s)
 {
 	return false;
+}
+
+static inline void wnm_sleep_mode_clear(struct wpa_supplicant *wpa_s)
+{
 }
 
 #endif /* CONFIG_WNM */

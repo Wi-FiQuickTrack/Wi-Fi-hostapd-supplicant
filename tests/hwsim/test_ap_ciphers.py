@@ -63,6 +63,7 @@ def check_group_mgmt_cipher(dev, ap, cipher, sta_req_cipher=None):
     hwsim_utils.test_connectivity(dev, hapd)
     hapd.request("DEAUTHENTICATE ff:ff:ff:ff:ff:ff")
     dev.wait_disconnected()
+    time.sleep(0.1)
     if wt.get_bss_counter('valid_bip_mmie', ap['bssid']) < 1:
         raise Exception("No valid BIP MMIE seen")
     if wt.get_bss_counter('bip_deauth', ap['bssid']) < 1:
@@ -549,8 +550,17 @@ def get_rx_spec(phy, keytype=KT_PTK):
             files = os.listdir(keydir)
             if keytype == KT_PTK and "station" not in files:
                 continue
-            if keytype != KT_PTK and "station" in files:
-                continue
+            try:
+                # if present, check pairwise flag
+                with open(keydir + '/conf_flags') as f:
+                    flags = int(f.read(), 0)
+                if keytype != KT_PTK and flags & (1 << 3):
+                    continue
+                if keytype == KT_PTK and not (flags & (1 << 3)):
+                    continue
+            except OSError as e:
+                if keytype != KT_PTK and "station" in files:
+                    continue
             with open(keydir + "/rx_spec") as f:
                 return f.read()
     except OSError as e:
@@ -573,8 +583,17 @@ def get_tk_replay_counter(phy, keytype=KT_PTK):
             files = os.listdir(keydir)
             if keytype == KT_PTK and "station" not in files:
                 continue
-            if keytype != KT_PTK and "station" in files:
-                continue
+            try:
+                # if present, check pairwise flag
+                with open(keydir + '/conf_flags') as f:
+                    flags = int(f.read(), 0)
+                if keytype != KT_PTK and flags & (1 << 3):
+                    continue
+                if keytype == KT_PTK and not (flags & (1 << 3)):
+                    continue
+            except OSError as e:
+                if keytype != KT_PTK and "station" in files:
+                    continue
             with open(keydir + "/replays") as f:
                 return int(f.read())
     except OSError as e:

@@ -22,6 +22,8 @@
 #include "hs20.h"
 #include "wpa_auth.h"
 #include "hw_features.h"
+#include "robust_av.h"
+#include "beacon.h"
 #include "ap_drv_ops.h"
 
 
@@ -78,8 +80,12 @@ int hostapd_build_ap_extra_ies(struct hostapd_data *hapd,
 	/* ext_capab can be max length 255 */
 	u8 buf[300], *pos;
 #else
-	u8 buf[200], *pos;
+	u8 buf[208], *pos;
 #endif
+#ifdef CONFIG_P2P
+	u8 rsn_override[3 * (2 + 255)];
+	size_t len;
+#endif /* CONFIG_P2P */
 
 	*beacon_ret = *proberesp_ret = *assocresp_ret = NULL;
 
@@ -124,8 +130,15 @@ int hostapd_build_ap_extra_ies(struct hostapd_data *hapd,
 		goto fail;
 #endif /* CONFIG_FILS */
 
+	pos = hostapd_eid_wfa_capab(hapd, NULL, buf);
+	if (add_buf_data(&beacon, buf, pos - buf) < 0 ||
+	    add_buf_data(&proberesp, buf, pos - buf) < 0 ||
+	    add_buf_data(&assocresp, buf, pos - buf) < 0)
+		goto fail;
+
 	if (!hapd->conf->rsn_override_omit_rsnxe) {
-		pos = hostapd_eid_rsnxe(hapd, buf, sizeof(buf));
+		pos = hostapd_eid_rsnxe(hapd, buf, sizeof(buf),
+					hapd->conf->rsnxe_capab_mask);
 		if (add_buf_data(&assocresp, buf, pos - buf) < 0)
 			goto fail;
 	}
@@ -217,6 +230,19 @@ int hostapd_build_ap_extra_ies(struct hostapd_data *hapd,
 	add_buf(&proberesp, hapd->conf->presp_elements);
 #endif /* CONFIG_TESTING_OPTIONS */
 	add_buf(&assocresp, hapd->conf->assocresp_elements);
+
+#ifdef CONFIG_P2P
+	len = hostapd_get_rsn_override_elems_len(hapd);
+	if (len > sizeof(rsn_override))
+		goto fail;
+	pos = hostapd_get_rsn_override_elems(hapd, rsn_override,
+					     sizeof(rsn_override));
+	if (add_buf_data(&beacon, rsn_override,
+			 pos - rsn_override) < 0 ||
+	    add_buf_data(&proberesp, rsn_override,
+			 pos - rsn_override) < 0)
+		goto fail;
+#endif /* CONFIG_P2P */
 
 	*beacon_ret = beacon;
 	*proberesp_ret = proberesp;
@@ -375,7 +401,14 @@ int hostapd_vlan_if_add(struct hostapd_data *hapd, const char *ifname)
 {
 	char force_ifname[IFNAMSIZ];
 	u8 if_addr[ETH_ALEN];
-	return hostapd_if_add(hapd, WPA_IF_AP_VLAN, ifname, hapd->own_addr,
+	const u8 *addr = hapd->own_addr;
+
+#ifdef CONFIG_IEEE80211BE
+	if (hapd->conf->mld_ap)
+		addr = hapd->mld->mld_addr;
+#endif /* CONFIG_IEEE80211BE */
+
+	return hostapd_if_add(hapd, WPA_IF_AP_VLAN, ifname, addr,
 			      NULL, NULL, force_ifname, if_addr, NULL, 0);
 }
 
@@ -387,7 +420,7 @@ int hostapd_vlan_if_remove(struct hostapd_data *hapd, const char *ifname)
 
 
 int hostapd_set_wds_sta(struct hostapd_data *hapd, char *ifname_wds,
-			const u8 *addr, int aid, int val)
+			const u8 *addr, int ifname_id, int val)
 {
 	const char *bridge = NULL;
 
@@ -397,7 +430,7 @@ int hostapd_set_wds_sta(struct hostapd_data *hapd, char *ifname_wds,
 		bridge = hapd->conf->wds_bridge;
 	else if (hapd->conf->bridge[0])
 		bridge = hapd->conf->bridge;
-	return hapd->driver->set_wds_sta(hapd->drv_priv, addr, aid, val,
+	return hapd->driver->set_wds_sta(hapd->drv_priv, addr, ifname_id, val,
 					 bridge, ifname_wds);
 }
 
@@ -475,10 +508,12 @@ int hostapd_sta_add(struct hostapd_data *hapd,
 		    size_t he_capab_len,
 		    const struct ieee80211_eht_capabilities *eht_capab,
 		    size_t eht_capab_len,
+		    const struct ieee80211_uhr_capabilities *uhr_capab,
+		    size_t uhr_capab_len,
 		    const struct ieee80211_he_6ghz_band_cap *he_6ghz_capab,
 		    u32 flags, u8 qosinfo, u8 vht_opmode, int supp_p2p_ps,
 		    int set, const u8 *link_addr, bool mld_link_sta,
-		    u16 eml_cap)
+		    u16 eml_cap, bool epp_sta)
 {
 	struct hostapd_sta_add_params params;
 
@@ -500,6 +535,8 @@ int hostapd_sta_add(struct hostapd_data *hapd,
 	params.he_capab_len = he_capab_len;
 	params.eht_capab = eht_capab;
 	params.eht_capab_len = eht_capab_len;
+	params.uhr_capab = uhr_capab;
+	params.uhr_capab_len = uhr_capab_len;
 	params.he_6ghz_capab = he_6ghz_capab;
 	params.vht_opmode_enabled = !!(flags & WLAN_STA_VHT_OPMODE_ENABLED);
 	params.vht_opmode = vht_opmode;
@@ -508,6 +545,9 @@ int hostapd_sta_add(struct hostapd_data *hapd,
 	params.support_p2p_ps = supp_p2p_ps;
 	params.set = set;
 	params.mld_link_id = -1;
+#ifdef CONFIG_ENC_ASSOC
+	params.epp_sta = epp_sta;
+#endif /* CONFIG_ENC_ASSOC */
 
 #ifdef CONFIG_IEEE80211BE
 	/*
@@ -525,16 +565,6 @@ int hostapd_sta_add(struct hostapd_data *hapd,
 #endif /* CONFIG_IEEE80211BE */
 
 	return hapd->driver->sta_add(hapd->drv_priv, &params);
-}
-
-
-int hostapd_add_tspec(struct hostapd_data *hapd, const u8 *addr,
-		      u8 *tspec_ie, size_t tspec_ielen)
-{
-	if (hapd->driver == NULL || hapd->driver->add_tspec == NULL)
-		return 0;
-	return hapd->driver->add_tspec(hapd->drv_priv, addr, tspec_ie,
-				       tspec_ielen);
 }
 
 
@@ -659,18 +689,27 @@ int hostapd_set_freq(struct hostapd_data *hapd, enum hostapd_hw_mode mode,
 {
 	struct hostapd_freq_params data;
 	struct hostapd_hw_modes *cmode = hapd->iface->current_mode;
+	struct hostapd_channel_info info = {
+		.mode = mode,
+		.freq = freq,
+		.channel = channel,
+		.edmg.enabled = edmg,
+		.edmg.channel = edmg_channel,
+		.ht.enabled = ht_enabled,
+		.vht.enabled = vht_enabled,
+		.he.enabled = he_enabled,
+		.eht.enabled = eht_enabled,
+		.ht.sec_channel_offset = sec_channel_offset,
+		.oper_chwidth = oper_chwidth,
+		.center_segment0 = center_segment0,
+		.center_segment1 = center_segment1,
+		.vht.caps = cmode ? cmode->vht_capab : 0,
+		.he.cap = cmode ? &cmode->he_capab[IEEE80211_MODE_AP] : NULL,
+		.eht.cap = cmode ? &cmode->eht_capab[IEEE80211_MODE_AP] : NULL,
+		.eht.punct_bitmap = hostapd_get_punct_bitmap(hapd),
+	};
 
-	if (hostapd_set_freq_params(&data, mode, freq, channel, edmg,
-				    edmg_channel, ht_enabled,
-				    vht_enabled, he_enabled, eht_enabled,
-				    sec_channel_offset, oper_chwidth,
-				    center_segment0, center_segment1,
-				    cmode ? cmode->vht_capab : 0,
-				    cmode ?
-				    &cmode->he_capab[IEEE80211_MODE_AP] : NULL,
-				    cmode ?
-				    &cmode->eht_capab[IEEE80211_MODE_AP] :
-				    NULL, hostapd_get_punct_bitmap(hapd)))
+	if (hostapd_set_freq_params(&data, &info))
 		return -1;
 
 	if (hapd->driver == NULL)
@@ -763,15 +802,7 @@ hostapd_get_hw_feature_data(struct hostapd_data *hapd, u16 *num_modes,
 	    !hapd->drv_priv)
 		return NULL;
 	return hapd->driver->get_hw_feature_data(hapd->drv_priv, num_modes,
-						 flags, dfs_domain);
-}
-
-
-int hostapd_driver_commit(struct hostapd_data *hapd)
-{
-	if (hapd->driver == NULL || hapd->driver->commit == NULL)
-		return 0;
-	return hapd->driver->commit(hapd->drv_priv);
+						 flags, dfs_domain, NULL, 0);
 }
 
 
@@ -929,20 +960,23 @@ int hostapd_drv_sta_disassoc(struct hostapd_data *hapd,
 			     const u8 *addr, int reason)
 {
 	const u8 *own_addr = hapd->own_addr;
+	int link_id = -1;
 
 #ifdef CONFIG_IEEE80211BE
 	if (hapd->conf->mld_ap) {
 		struct sta_info *sta = ap_get_sta(hapd, addr);
 
-		if (ap_sta_is_mld(hapd, sta))
+		if (ap_sta_is_mld(hapd, sta)) {
 			own_addr = hapd->mld->mld_addr;
+			link_id = hapd->mld_link_id;
+		}
 	}
 #endif /* CONFIG_IEEE80211BE */
 
 	if (!hapd->driver || !hapd->driver->sta_disassoc || !hapd->drv_priv)
 		return 0;
 	return hapd->driver->sta_disassoc(hapd->drv_priv, own_addr, addr,
-					  reason);
+					  reason, link_id);
 }
 
 
@@ -959,7 +993,7 @@ int hostapd_drv_wnm_oper(struct hostapd_data *hapd, enum wnm_oper oper,
 #ifdef CONFIG_IEEE80211BE
 static bool hostapd_is_action_frame_link_agnostic(u8 category, u8 sub_category)
 {
-	/* As per IEEE P802.11be/D7.0, 35.3.14 (MLD individually addressed
+	/* As per IEEE Std 802.11be-2024, 35.3.14 (MLD individually addressed
 	 * Management frame delivery), between an AP MLD and a non-AP MLD, the
 	 * following individually addressed MMPDUs shall be intended for an MLD.
 	 */
@@ -1094,6 +1128,23 @@ int hostapd_start_dfs_cac(struct hostapd_iface *iface,
 	struct hostapd_freq_params data;
 	int res;
 	struct hostapd_hw_modes *cmode = iface->current_mode;
+	struct hostapd_channel_info info = {
+		.mode = mode,
+		.freq = freq,
+		.channel = channel,
+		.ht.enabled = ht_enabled,
+		.vht.enabled = vht_enabled,
+		.he.enabled = he_enabled,
+		.eht.enabled = eht_enabled,
+		.ht.sec_channel_offset = sec_channel_offset,
+		.oper_chwidth = oper_chwidth,
+		.center_segment0 = center_segment0,
+		.center_segment1 = center_segment1,
+		.vht.caps = cmode ? cmode->vht_capab : 0,
+		.he.cap = cmode ? &cmode->he_capab[IEEE80211_MODE_AP] : NULL,
+		.eht.cap = cmode ? &cmode->eht_capab[IEEE80211_MODE_AP] : NULL,
+		.eht.punct_bitmap = hostapd_get_punct_bitmap(hapd),
+	};
 
 	if (!hapd->driver || !hapd->driver->start_dfs_cac || !cmode)
 		return 0;
@@ -1104,16 +1155,7 @@ int hostapd_start_dfs_cac(struct hostapd_iface *iface,
 		return -1;
 	}
 
-	if (hostapd_set_freq_params(&data, mode, freq, channel, 0, 0,
-				    ht_enabled,
-				    vht_enabled, he_enabled, eht_enabled,
-				    sec_channel_offset,
-				    oper_chwidth, center_segment0,
-				    center_segment1,
-				    cmode->vht_capab,
-				    &cmode->he_capab[IEEE80211_MODE_AP],
-				    &cmode->eht_capab[IEEE80211_MODE_AP],
-				    hostapd_get_punct_bitmap(hapd))) {
+	if (hostapd_set_freq_params(&data, &info)) {
 		wpa_printf(MSG_ERROR, "Can't set freq params");
 		return -1;
 	}
@@ -1156,7 +1198,8 @@ void hostapd_get_hw_mode_any_channels(struct hostapd_data *hapd,
 {
 	int i;
 	bool is_no_ir = false;
-	bool allow_6g_acs = hostapd_config_check_bss_6g(hapd->conf) &&
+	bool allow_6g_acs = is_6ghz_op_class(hapd->iconf->op_class) &&
+		hostapd_config_check_bss_6g(hapd->conf) &&
 		(hapd->iface->conf->ieee80211ax ||
 		 hapd->iface->conf->ieee80211be);
 
@@ -1242,8 +1285,7 @@ int hostapd_drv_do_acs(struct hostapd_data *hapd)
 	params.hw_mode = hapd->iface->conf->hw_mode;
 	params.link_id = -1;
 #ifdef CONFIG_IEEE80211BE
-	if (hapd->conf->mld_ap && hapd->iconf->ieee80211be &&
-	    !hapd->conf->disable_11be)
+	if (hapd->conf->mld_ap)
 		params.link_id = hapd->mld_link_id;
 #endif /* CONFIG_IEEE80211BE */
 
@@ -1393,4 +1435,26 @@ int hostapd_add_pmkid(struct hostapd_data *hapd, const u8 *bssid, const u8 *pmk,
 	params.pmk_len = pmk_len;
 
 	return hostapd_drv_add_pmkid(hapd, &params);
+}
+
+
+static int hostapd_drv_remove_pmkid(struct hostapd_data *hapd,
+				    struct wpa_pmkid_params *params)
+{
+	if (!hapd->driver || !hapd->driver->remove_pmkid || !hapd->drv_priv)
+		return 0;
+	return hapd->driver->remove_pmkid(hapd->drv_priv, params);
+}
+
+
+int hostapd_remove_pmkid(struct hostapd_data *hapd, const u8 *sta_addr,
+			 const u8 *pmkid)
+{
+	struct wpa_pmkid_params params;
+
+	os_memset(&params, 0, sizeof(params));
+	params.bssid = sta_addr;
+	params.pmkid = pmkid;
+
+	return hostapd_drv_remove_pmkid(hapd, &params);
 }

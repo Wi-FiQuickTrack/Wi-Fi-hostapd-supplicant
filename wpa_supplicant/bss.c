@@ -854,6 +854,12 @@ wpa_bss_update(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 		bool update_current_bss = wpa_s->current_bss == bss;
 		bool update_ml_probe_bss = wpa_s->ml_connect_probe_bss == bss;
 		int update_link_bss = -1;
+#ifdef CONFIG_WNM
+		bool update_wnm_target = wpa_s->wnm_target_bss == bss;
+#endif /* CONFIG_WNM */
+#ifdef CONFIG_INTERWORKING
+		bool update_interworking = wpa_s->interworking_gas_bss == bss;
+#endif /* CONFIG_INTERWORKING */
 
 		for (j = 0; j < MAX_NUM_MLD_LINKS; j++) {
 			if (wpa_s->links[j].bss == bss) {
@@ -884,6 +890,15 @@ wpa_bss_update(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 
 			if (update_link_bss >= 0)
 				wpa_s->links[update_link_bss].bss = nbss;
+
+#ifdef CONFIG_WNM
+			if (update_wnm_target)
+				wpa_s->wnm_target_bss = nbss;
+#endif /* CONFIG_WNM */
+#ifdef CONFIG_INTERWORKING
+			if (update_interworking)
+				wpa_s->interworking_gas_bss = nbss;
+#endif /* CONFIG_INTERWORKING */
 
 			if (cwork)
 				wpa_bss_update_pending_connect(cwork, nbss);
@@ -1684,16 +1699,18 @@ wpa_bss_parse_ml_rnr_ap_info(struct wpa_supplicant *wpa_s,
  * @wpa_s: Pointer to wpa_supplicant data
  * @ssid: Network config
  * @bss: BSS table entry
- * Returns: true if the BSS configuration matches local profile and the elements
- * meet MLO requirements, false otherwise
- * @key_mgmt: Pointer to store key management
  * @rsne_type_p: Type of RSNE to validate. If -1 is given, choose as per the
  *	presence of RSN elements (association link); otherwise, validate
  *	against the requested type (other affiliated links).
+ * @ref_rsne: Buffer for RSNE data; filled in from the main link to compare
+ *	against and used internally
+ * Returns: true if the BSS configuration matches local profile and the elements
+ * meet MLO requirements, false otherwise
  */
 static bool
 wpa_bss_validate_rsne_ml(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
-			 struct wpa_bss *bss, int *key_mgmt, int *rsne_type_p)
+			 struct wpa_bss *bss, int *rsne_type_p,
+			 struct wpa_ie_data *ref_rsne)
 {
 	struct ieee802_11_elems elems;
 	struct wpa_ie_data wpa_ie;
@@ -1742,18 +1759,94 @@ wpa_bss_validate_rsne_ml(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
 		return false;
 	}
 
+	/*
+	 * Security Profile element preference (IEEE P802.11bn/D2.0, 37.33):
+	 * If this link's AP advertises a Security Profile element whose
+	 * profile number implies an AKM/cipher that matches the STA's
+	 * config, augment wpa_ie.key_mgmt/pairwise_cipher so the checks below
+	 * pass even when the RSNE/RSNOE/RSNO2E does not explicitly list those
+	 * values. Without this, an AP MLD that only advertises CCMP/legacy AKMs
+	 * in its RSNE but supports GCMP-256 via a Security Profile would have
+	 * this link (and potentially all links, since they share the same
+	 * requirement) wrongly excluded from the usable-links bitmap.
+	 */
+	if (wpas_security_profile_active(wpa_s)) {
+		const u8 *sp;
+		int sp_key_mgmt;
+
+		sp = wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SECURITY_PROFILE);
+
+		sp_key_mgmt = security_profile_get_key_mgmt(sp, ssid->key_mgmt);
+		if (!sp_key_mgmt ||
+		    !(ssid->pairwise_cipher & WPA_CIPHER_GCMP_256))
+			goto no_sp_match;
+
+		if (!(wpa_ie.pairwise_cipher & WPA_CIPHER_GCMP_256)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Security Profile element overrides RSNE pairwise cipher (GCMP-256)");
+			wpa_ie.pairwise_cipher |= WPA_CIPHER_GCMP_256;
+		}
+
+		if (!(wpa_ie.key_mgmt & ssid->key_mgmt)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Security Profile element overrides RSN element AKM (key_mgmt=0x%x)",
+				sp_key_mgmt);
+			wpa_ie.key_mgmt |= sp_key_mgmt;
+		}
+	no_sp_match:
+	}
+
 	wpa_ie.key_mgmt &= ~(WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK |
 			     WPA_KEY_MGMT_PSK_SHA256);
+	if (!(wpa_ie.key_mgmt & ssid->key_mgmt)) {
+		wpa_dbg(wpa_s, MSG_DEBUG, "MLD: No valid key management");
+		return false;
+	}
 	wpa_dbg(wpa_s, MSG_DEBUG, "MLD: key_mgmt=0x%x", wpa_ie.key_mgmt);
 
-	if (key_mgmt)
-		*key_mgmt = wpa_ie.key_mgmt;
+	wpa_ie.pairwise_cipher &= ~(WPA_CIPHER_NONE | WPA_CIPHER_WEP40 |
+				    WPA_CIPHER_WEP104 | WPA_CIPHER_TKIP);
+	if (!(wpa_ie.pairwise_cipher & ssid->pairwise_cipher)) {
+		wpa_dbg(wpa_s, MSG_DEBUG, "MLD: No valid pairwise cipher");
+		return false;
+	}
 
-	*rsne_type_p = rsne_type;
+	if (*rsne_type_p == -1) {
+		os_memcpy(ref_rsne, &wpa_ie, sizeof(wpa_ie));
 
-	return !!(wpa_ie.key_mgmt & ssid->key_mgmt);
+		*rsne_type_p = rsne_type;
+	} else {
+		/* Verify the neighbor given rsne_type_p and ref_rsne */
+		if (!(wpa_ie.key_mgmt & ref_rsne->key_mgmt)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Neighbor without common AKM");
+			return false;
+		}
+
+		if (!(wpa_ie.pairwise_cipher & ref_rsne->pairwise_cipher)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Neighbor without common pairwise cipher");
+			return false;
+		}
+	}
+
+	return true;
 }
 
+
+/*
+ * SME-based association with an AP MLD requires the driver to have a
+ * sufficiently recent scan entry for every requested link. With nl80211-based
+ * drivers, cfg80211 rejects the association if the BSS entry for any link is
+ * older than 30 seconds (IEEE80211_SCAN_RESULT_EXPIRE). Since the BSS table in
+ * wpa_supplicant keeps entries considerably longer than that
+ * (bss_expiration_age, 180 seconds by default) and does not refresh entries for
+ * the links of the current AP MLD while associated, consider an affiliated link
+ * with an older scan entry to be missing so that an ML probe request gets used
+ * to refresh the information before association. Leave some margin below the
+ * kernel limit to cover the time needed for authentication.
+ */
+#define WPA_BSS_ML_LINK_FRESH_AGE 25 /* seconds */
 
 /**
  * wpa_bss_get_usable_links - Retrieve the usable links of the AP MLD
@@ -1769,17 +1862,21 @@ wpa_bss_validate_rsne_ml(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
 u16 wpa_bss_get_usable_links(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 			     struct wpa_ssid *ssid, u16 *missing_links)
 {
-	int rsne_type, key_mgmt;
+	struct wpa_ie_data rsne;
+	struct os_reltime now;
+	int rsne_type;
 	u16 usable_links = 0;
 	u8 link_id;
 
 	if (!bss->valid_links)
 		return 0;
 
+	os_get_reltime(&now);
+
 	rsne_type = -1;
+	os_memset(&rsne, 0, sizeof(rsne));
 	if (ssid &&
-	    !wpa_bss_validate_rsne_ml(wpa_s, ssid, bss, &key_mgmt,
-				      &rsne_type)) {
+	    !wpa_bss_validate_rsne_ml(wpa_s, ssid, bss, &rsne_type, &rsne)) {
 		wpa_dbg(wpa_s, MSG_DEBUG, "MLD: No valid key management");
 		return 0;
 	}
@@ -1788,6 +1885,7 @@ u16 wpa_bss_get_usable_links(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 
 	for_each_link(bss->valid_links, link_id) {
 		struct wpa_bss *neigh_bss;
+		u16 ext_mld_capa_mask;
 
 		if (link_id == bss->mld_link_id)
 			continue;
@@ -1807,9 +1905,77 @@ u16 wpa_bss_get_usable_links(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 			continue;
 		}
 
-		if (ssid) {
-			int neigh_key_mgmt;
+		if (os_reltime_expired(&now, &neigh_bss->last_update,
+				       WPA_BSS_ML_LINK_FRESH_AGE)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Scan entry for neighbor " MACSTR
+				" is too old for association; consider link %u missing",
+				MAC2STR(neigh_bss->bssid), link_id);
+			if (missing_links)
+				*missing_links |= BIT(link_id);
+			continue;
+		}
 
+		/* Check that the affiliated links are for the same AP MLD and
+		 * the information matches */
+		if (!neigh_bss->valid_links) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Neighbor without Multi-Link support");
+			continue;
+		}
+
+		if (neigh_bss->mld_link_id != link_id) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Neighbor has unexpected link ID (%d != %d)",
+				neigh_bss->mld_link_id, link_id);
+			continue;
+		}
+
+		if (!ether_addr_equal(bss->mld_addr, neigh_bss->mld_addr)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Neighbor has a different MLD MAC address ("
+				MACSTR " != " MACSTR ")",
+				MAC2STR(neigh_bss->mld_addr),
+				MAC2STR(bss->mld_addr));
+			continue;
+		}
+
+		if ((bss->mld_capa & ~EHT_ML_MLD_CAPA_RESERVED) !=
+		    (neigh_bss->mld_capa & ~EHT_ML_MLD_CAPA_RESERVED)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Neighbor's MLD Capabilities do not match (0x%04x != 0x%04x)",
+				neigh_bss->mld_capa, bss->mld_capa);
+			continue;
+		}
+
+		if ((bss->eml_capa & ~EHT_ML_EML_CAPA_RESERVED) !=
+		    (neigh_bss->eml_capa & ~EHT_ML_EML_CAPA_RESERVED)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Neighbor's EML Capabilities do not match (0x%04x != 0x%04x",
+				neigh_bss->eml_capa, bss->eml_capa);
+			continue;
+		}
+
+		/*
+		 * Check well-defined values in Extended MLD Capabilities.
+		 * In particular the Recommended Max Simultaneous Links
+		 * subfield may change over time and is reserved depending on
+		 * the frame that it is carried in.
+		 * See IEEE Std 802.11be-2024, Table 9-417o.
+		 */
+		ext_mld_capa_mask =
+			EHT_ML_EXT_MLD_CAPA_OP_PARAM_UPDATE |
+			EHT_ML_EXT_MLD_CAPA_NSTR_UPDATE |
+			EHT_ML_EXT_MLD_CAPA_EMLSR_ENA_ONE_LINK;
+		if ((bss->ext_mld_capa & ext_mld_capa_mask) !=
+		    (neigh_bss->ext_mld_capa & ext_mld_capa_mask)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Neighbors Extended MLD Capabilities do not match (0x%04x != 0x%04x)",
+				neigh_bss->ext_mld_capa, bss->ext_mld_capa);
+			continue;
+		}
+
+		if (ssid) {
 			/* As per IEEE Std 802.11be-2024, 12.6.2 (RSNA
 			 * selection), all APs affiliated with an AP MLD shall
 			 * advertise at least one common AKM suite selector in
@@ -1818,9 +1984,7 @@ u16 wpa_bss_get_usable_links(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 			 * association link.
 			 */
 			if (!wpa_bss_validate_rsne_ml(wpa_s, ssid, neigh_bss,
-						      &neigh_key_mgmt,
-						      &rsne_type) ||
-			    !(key_mgmt & neigh_key_mgmt)) {
+						      &rsne_type, &rsne)) {
 				wpa_printf(MSG_DEBUG,
 					   "MLD: Discard link %u due to RSN parameter mismatch",
 					   link_id);
@@ -1915,17 +2079,37 @@ void wpa_bss_parse_basic_ml_element(struct wpa_supplicant *wpa_s,
 	    sizeof(*ml_basic_common_info) + 1 + 1 + 2)
 		goto out;
 
-	/* LINK_ID, BSS_PARAM_CH_COUNT, MLD_CAPA (see control/control_mask) */
-	link_id = ml_basic_common_info->variable[0] & EHT_ML_LINK_ID_MSK;
-	pos = 1 + 1 + 2;
+	/* Link ID Info, BSS Parameters Change Count (see control/control_mask)
+	 */
+	pos = 1 + 1;
 
+	/* Medium Synchronization Delay Information */
 	if (le_to_host16(eht_ml->ml_control) &
-	    BASIC_MULTI_LINK_CTRL_PRES_MSD_INFO)
+	    BASIC_MULTI_LINK_CTRL_PRES_MSD_INFO) {
+		if (ml_basic_common_info->len <
+		    sizeof(*ml_basic_common_info) + pos + 2)
+			goto out;
 		pos += 2;
+	}
 
+	/* EML Capabilities */
+	bss->eml_capa = 0;
 	if (le_to_host16(eht_ml->ml_control) &
-	    BASIC_MULTI_LINK_CTRL_PRES_EML_CAPA)
+	    BASIC_MULTI_LINK_CTRL_PRES_EML_CAPA) {
+		if (ml_basic_common_info->len <
+		    sizeof(*ml_basic_common_info) + pos + 2)
+			goto out;
+		bss->eml_capa =
+			WPA_GET_LE16(&ml_basic_common_info->variable[pos]);
 		pos += 2;
+	}
+
+	/* MLD Capabilities And Operations (always present, see
+	 * control/control_mask) */
+	if (ml_basic_common_info->len < sizeof(*ml_basic_common_info) + pos + 2)
+		goto out;
+	bss->mld_capa = WPA_GET_LE16(&ml_basic_common_info->variable[pos]);
+	pos += 2;
 
 	/* AP MLD ID from MLE if present (see comment below) */
 	if (le_to_host16(eht_ml->ml_control) &
@@ -1941,10 +2125,31 @@ void wpa_bss_parse_basic_ml_element(struct wpa_supplicant *wpa_s,
 		ap_mld_id = 0;
 	}
 
+	/* Extended MLD Capabilities And Operations */
+	bss->ext_mld_capa = 0;
+	if (le_to_host16(eht_ml->ml_control) &
+	    BASIC_MULTI_LINK_CTRL_PRES_EXT_MLD_CAP) {
+		if (ml_basic_common_info->len <
+		    sizeof(*ml_basic_common_info) + pos + 2)
+			goto out;
+
+		bss->ext_mld_capa =
+			WPA_GET_LE16(&ml_basic_common_info->variable[pos]);
+
+		pos += 2;
+	}
+
 	if (ml_basic_common_info->len < sizeof(*ml_basic_common_info) + pos)
 		goto out;
 
 	link_id = ml_basic_common_info->variable[0] & EHT_ML_LINK_ID_MSK;
+	if (link_id >= MAX_NUM_MLD_LINKS) {
+		wpa_printf(MSG_DEBUG, "MLD: Invalid link ID %u in Basic MLE",
+			   link_id);
+		goto out;
+	}
+
+	os_memcpy(bss->mld_addr, ml_basic_common_info->mld_addr, ETH_ALEN);
 
 	os_memcpy(bss->mld_addr, ml_basic_common_info->mld_addr, ETH_ALEN);
 
@@ -2110,6 +2315,8 @@ u16 wpa_bss_parse_reconf_ml_element(struct wpa_supplicant *wpa_s,
 			break;
 		}
 
+		if ((size_t) num_frag_subelems * 2 > len)
+			goto out;
 		len -= num_frag_subelems * 2;
 
 		if (2 + sub_elem_len > len) {
@@ -2119,7 +2326,7 @@ u16 wpa_bss_parse_reconf_ml_element(struct wpa_supplicant *wpa_s,
 			goto out;
 		}
 
-		if  (*pos == EHT_ML_SUB_ELEM_PER_STA_PROFILE &&
+		if  (*pos == MULTI_LINK_SUB_ELEM_ID_PER_STA_PROFILE &&
 		     sub_elem_len >= 2) {
 			const struct ieee80211_eht_per_sta_profile *sta_prof =
 				(const struct ieee80211_eht_per_sta_profile *)
@@ -2128,7 +2335,8 @@ u16 wpa_bss_parse_reconf_ml_element(struct wpa_supplicant *wpa_s,
 			u8 link_id;
 
 			link_id = control & EHT_PER_STA_RECONF_CTRL_LINK_ID_MSK;
-			removed_links |= BIT(link_id);
+			if (link_id < MAX_NUM_MLD_LINKS)
+				removed_links |= BIT(link_id);
 		}
 
 		pos += 2 + sub_elem_len;

@@ -1,5 +1,5 @@
 # EHT tests
-# Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc.
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 #
 # This software may be distributed under the terms of the BSD license.
 # See README for more details.
@@ -19,6 +19,8 @@ from tshark import run_tshark
 from test_gas import hs20_ap_params
 from test_dpp import check_dpp_capab, wait_auth_success
 from test_rrm import build_beacon_request, run_req_beacon, BeaconReport
+from p2p_utils import *
+import utils
 
 def eht_verify_wifi_version(dev):
     status = dev.get_status()
@@ -159,7 +161,8 @@ def test_prefer_eht_20(dev, apdev):
       raise Exception("Unexpected BSS1 est_throughput: " + est)
 
 def start_eht_sae_ap(apdev, ml=False, transition_mode=False,
-                     anti_clogging_token=False):
+                     anti_clogging_token=False, require_eht=False,
+                     bss_require_eht=False):
     params = hostapd.wpa2_params(ssid="eht", passphrase="12345678")
     params["ieee80211ax"] = "1"
     params["ieee80211be"] = "1"
@@ -176,6 +179,10 @@ def start_eht_sae_ap(apdev, ml=False, transition_mode=False,
     if ml:
         ml_elem = "ff0d6b" + "3001" + "0a" + "021122334455" + "01" + "00" + "00"
         params['vendor_elements'] = ml_elem
+    if require_eht:
+        params['require_eht'] = '1'
+    if bss_require_eht:
+        params['bss_require_eht'] = '1'
     try:
         hapd = hostapd.add_ap(apdev, params)
     except Exception as e:
@@ -199,6 +206,44 @@ def test_eht_sae(dev, apdev):
     finally:
         dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
+
+def run_eht_sae_require_eht(dev, hapd):
+    check_sae_capab(dev[0])
+
+    try:
+        dev[0].set("sae_groups", "20")
+        dev[0].set("sae_pwe", "2")
+        dev[0].connect("eht", key_mgmt="SAE-EXT-KEY", psk="12345678",
+                       ieee80211w="2", beacon_prot="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256", scan_freq="2412")
+        dev[0].request("REMOVE_NETWORK all")
+        dev[0].wait_disconnected()
+
+        dev[0].connect("eht", key_mgmt="SAE-EXT-KEY", psk="12345678",
+                       ieee80211w="2", beacon_prot="1",
+                       pairwise="GCMP-256", group="GCMP-256",
+                       group_mgmt="BIP-GMAC-256", scan_freq="2412",
+                       disable_eht="1", wait_connect=False)
+        ev = dev[0].wait_event(['CTRL-EVENT-ASSOC-REJECT'])
+        dev[0].request("DISCONNECT")
+        if not ev:
+            raise Exception('Rejection not found')
+        if "status_code=135" not in ev:
+            raise Exception("Unexpected association rejection status: " + ev)
+    finally:
+        dev[0].set("sae_groups", "")
+        dev[0].set("sae_pwe", "0")
+
+def test_eht_sae_require_eht(dev, apdev):
+    """EHT AP requiring EHT for association"""
+    hapd = start_eht_sae_ap(apdev[0], require_eht=True)
+    run_eht_sae_require_eht(dev, hapd)
+
+def test_eht_sae_bss_require_eht(dev, apdev):
+    """EHT AP requiring EHT for association in a BSS"""
+    hapd = start_eht_sae_ap(apdev[0], bss_require_eht=True)
+    run_eht_sae_require_eht(dev, hapd)
 
 def test_eht_sae_mlo(dev, apdev):
     """EHT+MLO AP with SAE"""
@@ -330,9 +375,13 @@ def test_eht_mld_discovery(dev, apdev):
         link1_params = {"ssid": ssid,
                         "hw_mode": "g",
                         "channel": "2"}
+        link2_params = {"ssid": ssid,
+                        "hw_mode": "g",
+                        "channel": "3"}
 
         hapd0 = eht_mld_enable_ap(hapd_iface, 0, link0_params)
         hapd1 = eht_mld_enable_ap(hapd_iface, 1, link1_params)
+        hapd2 = eht_mld_enable_ap(hapd_iface, 2, link2_params)
 
         # Only scan link 0
         res = wpas.request("SCAN freq=2412")
@@ -349,15 +398,16 @@ def test_eht_mld_discovery(dev, apdev):
 
         logger.info("Scan done")
 
-        rnr_pattern = re.compile(".*ap_info.*, mld ID=0, link ID=",
+        rnr_pattern = re.compile("^.*ap_info.*, bssid=(.*?),.*mld ID=0, link ID=([0-9]*).*$",
                                  re.MULTILINE)
         ml_pattern = re.compile(".*multi-link:.*, MLD addr=.*", re.MULTILINE)
 
         bss = wpas.request("BSS " + hapd0.own_addr())
         logger.info("BSS 0: " + str(bss))
 
-        if rnr_pattern.search(bss) is None:
-            raise Exception("RNR element not found for first link")
+        rnr_entries = rnr_pattern.findall(bss)
+        if (hapd1.own_addr(), '1') not in rnr_entries or (hapd2.own_addr(), '2') not in rnr_entries:
+            raise Exception("RNR entries for other links not found on first link, found: " + str(rnr_pattern.findall(bss)))
 
         if ml_pattern.search(bss) is None:
             raise Exception("ML element not found for first link")
@@ -379,8 +429,9 @@ def test_eht_mld_discovery(dev, apdev):
         bss = wpas.request("BSS " + hapd1.own_addr())
         logger.info("BSS 1: " + str(bss))
 
-        if rnr_pattern.search(bss) is None:
-            raise Exception("RNR element not found for second link")
+        rnr_entries = rnr_pattern.findall(bss)
+        if (hapd0.own_addr(), '0') not in rnr_entries or (hapd2.own_addr(), '2') not in rnr_entries:
+            raise Exception("RNR entries for other links not found on second link, found: " + str(rnr_entries))
 
         if ml_pattern.search(bss) is None:
             raise Exception("ML element not found for second link")
@@ -503,6 +554,9 @@ def _eht_mld_owe_two_links(dev, apdev, second_link_disabled=False,
             ev = wpas.wait_event(["CTRL-EVENT-DISCONNECTED"], timeout=65)
             if ev is not None:
                 raise Exception("Unexpected disconnection")
+        else:
+            wpas.request("DISCONNECT")
+            wpas.wait_disconnected()
 
 def test_eht_mld_owe_two_links_one_disabled(dev, apdev):
     """AP MLD with MLD client OWE connection when one of the AP MLD links is disabled"""
@@ -511,6 +565,85 @@ def test_eht_mld_owe_two_links_one_disabled(dev, apdev):
 def test_eht_mld_owe_two_links_only_one_negotiated(dev, apdev):
     """AP MLD with MLD client OWE connection when only one of the links is negotiated"""
     _eht_mld_owe_two_links(dev, apdev, only_one_link=True)
+
+def _eht_mld_owe(dev, apdev, links):
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        check_owe_capab(wpas)
+
+        ssid = "mld_ap_owe"
+        params = eht_mld_ap_wpa2_params(ssid, key_mgmt="OWE", mfp="2")
+
+        freqs = []
+        hapds = []
+        for link in range(links):
+            freqs.append(str(2412 + 5 * link))
+            params["channel"] = str(link + 1)
+            hapds.append(eht_mld_enable_ap(hapd_iface, link, params))
+        hapd0 = hapds[0]
+
+        # Check legacy client connection
+        dev[0].connect(ssid, scan_freq="2412", key_mgmt="OWE", ieee80211w="2")
+
+        wpas.connect(ssid, scan_freq=" ".join(freqs), key_mgmt="OWE",
+                     ieee80211w="2")
+
+        exp_links = 2 ** links - 1
+        eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                          valid_links=exp_links, active_links=exp_links)
+        eht_verify_wifi_version(wpas)
+        for h in hapds:
+            traffic_test(wpas, h)
+
+        wpas.request("DISCONNECT")
+        wpas.wait_disconnected()
+
+def test_eht_mld_owe_1_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 1 link"""
+    _eht_mld_owe(dev, apdev, 1)
+
+def test_eht_mld_owe_2_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 2 link"""
+    _eht_mld_owe(dev, apdev, 2)
+
+def test_eht_mld_owe_3_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 3 link"""
+    _eht_mld_owe(dev, apdev, 3)
+
+def test_eht_mld_owe_4_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 4 link"""
+    _eht_mld_owe(dev, apdev, 4)
+
+def test_eht_mld_owe_5_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 5 link"""
+    _eht_mld_owe(dev, apdev, 5)
+
+def test_eht_mld_owe_6_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 6 link"""
+    _eht_mld_owe(dev, apdev, 6)
+
+def test_eht_mld_owe_7_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 7 link"""
+    _eht_mld_owe(dev, apdev, 7)
+
+def test_eht_mld_owe_8_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 8 link"""
+    _eht_mld_owe(dev, apdev, 8)
+
+def test_eht_mld_owe_9_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 9 link"""
+    _eht_mld_owe(dev, apdev, 9)
+
+def test_eht_mld_owe_10_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 10 link"""
+    _eht_mld_owe(dev, apdev, 10)
+
+def test_eht_mld_owe_11_link(dev, apdev):
+    """AP MLD with MLD client OWE connection - 11 link"""
+    _eht_mld_owe(dev, apdev, 11)
 
 def test_eht_mld_sae_single_link(dev, apdev):
     """EHT MLD AP with MLD client SAE H2E connection using single link"""
@@ -940,8 +1073,71 @@ def test_eht_ml_probe_req(dev, apdev):
         if ev is None:
             raise Exception("ML_PROBE_REQ did not result in scan results")
 
+def _eht_mld_connect_probes(params, hidden=False):
+    """MLD client sends ML probe to connect to not discovered links"""
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        check_sae_capab(wpas)
+
+        ssid = "mld_ap"
+        passphrase = 'qwertyuiop'
+        link_params = eht_mld_ap_wpa2_params(ssid, passphrase, mfp="2",
+                                             key_mgmt="SAE", pwe='2')
+        link_params['channel'] = '1'
+        link_params['bssid'] = '00:11:22:33:44:01'
+        if hidden:
+            link_params['ignore_broadcast_ssid'] = '1'
+
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, link_params)
+
+        link_params['channel'] = '6'
+        link_params['bssid'] = '00:11:22:33:44:02'
+        hapd1 = eht_mld_enable_ap(hapd_iface, 1, link_params)
+
+        # In the hidden test, scan passively to have the BSSs without SSID
+        if hidden:
+            wpas.scan(freq="2412,2437", passive=True)
+
+        wpas.set("sae_pwe", "1")
+        wpas.connect(ssid, sae_password= passphrase, ieee80211w="2",
+                     key_mgmt="SAE", scan_freq="2412", scan_ssid="1")
+
+        filters = ['wlan.fc.type_subtype == 0x0004 && wlan.ext_tag.length == 8 && wlan.ext_tag.number == 107 && wlan.eht.multi_link.control == 0x0011 && wlan.eht.multi_link.common_info.length == 2 && wlan.eht.multi_link.common_info.mld_id == 0 && wlan.eht.multi_link.sta_profile.subelt_id == 0 && wlan.eht.multi_link.sta_profile.subelt_len == 2 && wlan.eht.multi_link.type_1.sta_profile_count == 1 && wlan.eht.multi_link.sta_profile_id_list == \'1\'',
+                   'wlan.fc.type_subtype == 0x0004 && wlan.ext_tag.length == 8 && wlan.ext_tag.number == 107 && wlan.eht.multi_link_control == 0x0011 && wlan.eht.multi_link.common_info.length == 2 && wlan.eht.multi_link.common_info.mld_id == 0 && wlan.eht.multi_link.sta_profile.subelt_id == 0 && wlan.eht.multi_link.sta_profile.subelt_len == 2 && wlan.eht.multi_link.type_1.sta_profile_count == 1 && wlan.eht.multi_link.sta_profile_id_list == 1',
+                   'wlan.fc.type_subtype == 0x0004 && wlan.ext_tag.number == 107 && wlan.ext_tag.data == 11:00:02:00:00:02:11:00']
+        out = run_tshark(os.path.join(params['logdir'], 'hwsim0.pcapng'),
+                         filters, display=['frame.number'])
+        if not out.splitlines():
+            raise Exception('ML probe request not found')
+
+        # Probe Response frame has the ML element, which will be fragmented
+        out = run_tshark(os.path.join(params['logdir'], "hwsim0.pcapng"),
+                         "wlan.fc.type_subtype == 0x0005 && wlan.ext_tag.number == 107 && wlan.ext_tag.length == 254",
+                         display=['frame.number'])
+        if not out.splitlines():
+            # This requires new tshark (e.g., 4.0.6); for now, ignore the issue
+            # to avoid forcing such upgrade.
+            logger.info('ML probe response not found')
+            #raise Exception('ML probe response not found')
+
+        eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                          valid_links=3, active_links=3)
+        traffic_test(wpas, hapd0)
+        traffic_test(wpas, hapd1)
+
 def test_eht_mld_connect_probes(dev, apdev, params):
     """MLD client sends ML probe to connect to not discovered links"""
+    _eht_mld_connect_probes(params)
+
+def test_eht_mld_connect_probes_hidden(dev, apdev, params):
+    """MLD client sends ML probe with SSID to connect to not discovered links"""
+    _eht_mld_connect_probes(params, hidden=True)
+
+def test_eht_mld_reconnect_stale_links(dev, apdev, params):
+    """MLD client uses ML probe to refresh stale link entries on reconnection"""
     with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
         HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
 
@@ -962,27 +1158,28 @@ def test_eht_mld_connect_probes(dev, apdev, params):
         hapd1 = eht_mld_enable_ap(hapd_iface, 1, link_params)
 
         wpas.set("sae_pwe", "1")
-        wpas.connect(ssid, sae_password= passphrase, ieee80211w="2",
+        # Make sure the BSS entries do not get removed from wpa_supplicant's
+        # BSS table while aging them below, so that the stale entry handling
+        # (and not the missing entry handling) gets exercised.
+        wpas.set("bss_expiration_age", "3600")
+        wpas.connect(ssid, sae_password=passphrase, ieee80211w="2",
                      key_mgmt="SAE", scan_freq="2412")
+        eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                          valid_links=3, active_links=3)
 
-        filters = ['wlan.fc.type_subtype == 0x0004 && wlan.ext_tag.length == 8 && wlan.ext_tag.number == 107 && wlan.eht.multi_link.control == 0x0011 && wlan.eht.multi_link.common_info.length == 2 && wlan.eht.multi_link.common_info.mld_id == 0 && wlan.eht.multi_link.sta_profile.subelt_id == 0 && wlan.eht.multi_link.sta_profile.subelt_len == 2 && wlan.eht.multi_link.type_1.sta_profile_count == 1 && wlan.eht.multi_link.sta_profile_id_list == \'1\'',
-                   'wlan.fc.type_subtype == 0x0004 && wlan.ext_tag.length == 8 && wlan.ext_tag.number == 107 && wlan.eht.multi_link_control == 0x0011 && wlan.eht.multi_link.common_info.length == 2 && wlan.eht.multi_link.common_info.mld_id == 0 && wlan.eht.multi_link.sta_profile.subelt_id == 0 && wlan.eht.multi_link.sta_profile.subelt_len == 2 && wlan.eht.multi_link.type_1.sta_profile_count == 1 && wlan.eht.multi_link.sta_profile_id_list == 1',
-                   'wlan.fc.type_subtype == 0x0004 && wlan.ext_tag.number == 107 && wlan.ext_tag.data == 11:00:02:00:00:02:11:00']
-        out = run_tshark(os.path.join(params['logdir'], 'hwsim0.pcapng'),
-                         filters, display=['frame.number'])
-        if not out.splitlines():
-            raise Exception('ML probe request not found')
+        wpas.request("DISCONNECT")
+        wpas.wait_disconnected()
 
-        # Probe Response frame has the ML element, which will be fragmented
-        out = run_tshark(os.path.join(params['logdir'], "hwsim0.pcapng"),
-                         "wlan.fc.type_subtype == 0x0005 && wlan.ext_tag.number == 107 && wlan.ext_tag.length == 254",
-                         display=['frame.number'])
-        if not out.splitlines():
-            # This requires new tshark (e.g., 4.0.6); for now, ignore the issue
-            # to avoid forcing such upgrade.
-            logger.info('ML probe response not found')
-            #raise Exception('ML probe response not found')
+        # Age the BSS table entries beyond the kernel's freshness limit for
+        # association (IEEE80211_SCAN_RESULT_EXPIRE = 30 seconds) while
+        # keeping them in wpa_supplicant's BSS table (bss_expiration_age is
+        # 180 seconds by default). The reconnection scan covers only the
+        # first link (scan_freq=2412), so the second link needs to be
+        # refreshed with an ML probe before association can succeed.
+        time.sleep(35)
 
+        wpas.request("RECONNECT")
+        wpas.wait_connected()
         eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
                           valid_links=3, active_links=3)
         traffic_test(wpas, hapd0)
@@ -1060,6 +1257,39 @@ def test_eht_all_links_rejected(dev, apdev, params):
             # After this message, a new scan clears the ignore and the STA
             # connects.
             wpas.wait_connected(timeout=15)
+
+def test_eht_assoc_failure(dev, apdev, params):
+    """EHT MLD AP with MLD client that fails the association the first time"""
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        check_sae_capab(wpas)
+
+        ssid = "mld_ap"
+        passphrase = 'qwertyuiop'
+        link_params = eht_mld_ap_wpa2_params(ssid, passphrase, mfp="2",
+                                             key_mgmt="SAE", pwe='2')
+        link_params['channel'] = '1'
+        link_params['bssid'] = '00:11:22:33:44:01'
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, link_params)
+
+        link_params['channel'] = '6'
+        link_params['bssid'] = '00:11:22:33:44:02'
+        hapd1 = eht_mld_enable_ap(hapd_iface, 1, link_params)
+
+        wpas.set("sae_pwe", "2")
+        with fail_test(wpas, 1, "denied-unspec;mlme_event_assoc"):
+            wpas.connect(ssid, sae_password=passphrase, ieee80211w="2",
+                         key_mgmt="SAE", scan_freq="2412")
+
+        # connection succeeds on the second attempt which uses an open
+        # authentication
+        eht_verify_status(wpas, hapd1, 2437, 20, is_ht=True, mld=True,
+                          valid_links=3, active_links=3)
+        traffic_test(wpas, hapd0)
+        traffic_test(wpas, hapd1)
 
 def test_eht_non_assoc_links_rejected(dev, apdev, params):
     """EHT MLD AP with all non assoc links rejected in association"""
@@ -1387,6 +1617,23 @@ def test_eht_ap_mld_proto(dev, apdev):
         hdr = "00000000" + bssid0 + mld_addr + bssid0 + "1000"
         send_check(hapd0, hdr + assocreq_start + mle + assocreq_end)
 
+        # Invalid link ID in Per-STA Profile
+        hapd0.note("Invalid link ID in Per-STA Profile")
+        addr0 = "021122334450"
+        addr1 = "021122334451"
+        mld_addr = "02112233445f"
+        hdr = "b0003a01" + bssid0 + addr0 + bssid0 + "1000"
+        mle = "ff0a6b000007" + mld_addr
+        auth = hdr + "0000" + "0100" + "0000" + mle
+        send_check(hapd0, auth)
+
+        mle = "ff716b000109" + mld_addr + "0000"
+        # Link Info - Per-STA Profile
+        mle += "0063" + "3f00" + "07" + addr1
+        mle += "3004" + "010802040b160c121824" + "32043048606c" + "2d1afe131bffff000000000000000000000100000000000000000000" + "ff16230178c81a400000bfce0000000000000000fafffaff" + "ff126c07007c0000feffff7f0100888888880000"
+        hdr = "00000000" + bssid0 + mld_addr + bssid0 + "1000"
+        send_check(hapd0, hdr + assocreq_start + mle + assocreq_end)
+
 def _5ghz_chanwidth_to_bw(op):
     return {
         0: "40",
@@ -1394,6 +1641,43 @@ def _5ghz_chanwidth_to_bw(op):
         2: "160",
         3: "80+80",
     }.get(op, "20")
+
+def eht_5ghz_params(channel, chanwidth, ccfs1, ccfs2=0,
+                    he_ccfs1=None, he_oper_chanwidth=None):
+    if he_ccfs1 is None:
+        he_ccfs1 = ccfs1
+    if he_oper_chanwidth is None:
+        he_oper_chanwidth = chanwidth
+
+    params = {"country_code": "US",
+              "hw_mode": "a",
+              "channel": str(channel),
+              "ieee80211n": "1",
+              "ieee80211ac": "1",
+              "ieee80211ax": "1",
+              "ieee80211be": "1",
+              "vht_oper_chwidth": str(he_oper_chanwidth),
+              "vht_oper_centr_freq_seg0_idx": str(he_ccfs1),
+              "vht_oper_centr_freq_seg1_idx": str(ccfs2),
+              "he_oper_chwidth": str(he_oper_chanwidth),
+              "he_oper_centr_freq_seg0_idx": str(he_ccfs1),
+              "he_oper_centr_freq_seg1_idx": str(ccfs2),
+              "eht_oper_centr_freq_seg0_idx": str(ccfs1),
+              "eht_oper_chwidth": str(chanwidth)}
+
+    if he_oper_chanwidth == 0:
+        if channel < he_ccfs1:
+                params["ht_capab"] = "[HT40+]"
+        elif channel > he_ccfs1:
+                params["ht_capab"] = "[HT40-]"
+    else:
+        params["ht_capab"] = "[HT40+]"
+        if he_oper_chanwidth == 2:
+            params["vht_capab"] = "[VHT160]"
+        elif he_oper_chanwidth == 3:
+            params["vht_capab"] = "[VHT160-80PLUS80]"
+
+    return params
 
 def _test_eht_5ghz(dev, apdev, channel, chanwidth, ccfs1, ccfs2=0,
                    eht_oper_puncturing_override=None,
@@ -1404,34 +1688,10 @@ def _test_eht_5ghz(dev, apdev, channel, chanwidth, ccfs1, ccfs2=0,
         he_oper_chanwidth = chanwidth
 
     try:
-        params = {"ssid": "eht",
-                  "country_code": "US",
-                  "hw_mode": "a",
-                  "channel": str(channel),
-                  "ieee80211n": "1",
-                  "ieee80211ac": "1",
-                  "ieee80211ax": "1",
-                  "ieee80211be": "1",
-                  "vht_oper_chwidth": str(he_oper_chanwidth),
-                  "vht_oper_centr_freq_seg0_idx": str(he_ccfs1),
-                  "vht_oper_centr_freq_seg1_idx": str(ccfs2),
-                  "he_oper_chwidth": str(he_oper_chanwidth),
-                  "he_oper_centr_freq_seg0_idx": str(he_ccfs1),
-                  "he_oper_centr_freq_seg1_idx": str(ccfs2),
-                  "eht_oper_centr_freq_seg0_idx": str(ccfs1),
-                  "eht_oper_chwidth": str(chanwidth)}
+        params = eht_5ghz_params(channel, chanwidth, ccfs1, ccfs2,
+                                 he_ccfs1, he_oper_chanwidth)
+        params['ssid'] = 'eht'
 
-        if he_oper_chanwidth == 0:
-            if channel < he_ccfs1:
-                  params["ht_capab"] = "[HT40+]"
-            elif channel > he_ccfs1:
-                  params["ht_capab"] = "[HT40-]"
-        else:
-            params["ht_capab"] = "[HT40+]"
-            if he_oper_chanwidth == 2:
-                params["vht_capab"] = "[VHT160]"
-            elif he_oper_chanwidth == 3:
-                params["vht_capab"] = "[VHT160-80PLUS80]"
 
         if eht_oper_puncturing_override:
             params['eht_oper_puncturing_override'] = eht_oper_puncturing_override
@@ -1516,7 +1776,7 @@ def _6ghz_op_class_to_bw(op):
         137: "320",
     }.get(op, "20")
 
-def _test_eht_6ghz(dev, apdev, channel, op_class, ccfs1):
+def _test_eht_6ghz(dev, apdev, channel, op_class, ccfs1, stop=True):
     check_sae_capab(dev[0])
 
     # CA enables 320 MHz channels without NO-IR restriction
@@ -1530,7 +1790,16 @@ def _test_eht_6ghz(dev, apdev, channel, op_class, ccfs1):
         params["ieee80211be"] = "1"
         params["channel"] = str(channel)
         params["op_class"] = str(op_class)
-        params["he_oper_centr_freq_seg0_idx"] = str(ccfs1)
+
+        if op_class == 137:
+            if ccfs1 > channel:
+                he_ccfs1 = ccfs1 - 16
+            else:
+                he_ccfs1 = ccfs1 + 16
+            params["he_oper_centr_freq_seg0_idx"] = str(he_ccfs1)
+        else:
+            params["he_oper_centr_freq_seg0_idx"] = str(ccfs1)
+
         params["eht_oper_centr_freq_seg0_idx"] = str(ccfs1)
         params["country_code"] = "CA"
 
@@ -1567,14 +1836,18 @@ def _test_eht_6ghz(dev, apdev, channel, op_class, ccfs1):
         if op_class not in supp_op_classes:
             raise Exception("STA did not indicate support for opclass %d" % op_class)
         hwsim_utils.test_connectivity(dev[0], hapd)
-        dev[0].request("DISCONNECT")
-        dev[0].wait_disconnected()
-        hapd.wait_sta_disconnect()
-        hapd.disable()
+        if stop:
+            dev[0].request("DISCONNECT")
+            dev[0].wait_disconnected()
+            hapd.wait_sta_disconnect()
+            hapd.disable()
+        else:
+            return hapd
     finally:
-        dev[0].set("sae_pwe", "0")
-        dev[0].cmd_execute(['iw', 'reg', 'set', '00'])
-        wait_regdom_changes(dev[0])
+        if stop:
+            dev[0].set("sae_pwe", "0")
+            dev[0].cmd_execute(['iw', 'reg', 'set', '00'])
+            wait_regdom_changes(dev[0])
 
 def test_eht_6ghz_20mhz(dev, apdev):
     """EHT with 20 MHz channel width on 6 GHz"""
@@ -1603,6 +1876,41 @@ def test_eht_6ghz_320mhz_2(dev, apdev):
 def test_eht_6ghz_320mhz_3(dev, apdev):
     """EHT with 320 MHz channel width on 6 GHz center 31 primary 37"""
     _test_eht_6ghz(dev, apdev, 37, 137, 31)
+
+def test_eht_6ghz_320mhz_cs(dev, apdev):
+    """EHT with 320 MHz channel width on 6 GHz and CSA"""
+    try:
+        hapd = _test_eht_6ghz(dev, apdev, 5, 137, 31, stop=False)
+
+        if "FAIL" in hapd.request("CHAN_SWITCH 8 6135 blocktx he eht bandwidth=320 center_freq1=6265"):
+            raise Exception("CHAN_SWITCH failed")
+
+        ev = hapd.wait_event(["CTRL-EVENT-CHANNEL-SWITCH"], timeout=5)
+        if ev is None:
+            raise Exception("Channel switch event not received (AP)")
+        if "freq=6135" not in ev or \
+           "ch_width=320 MHz" not in ev or \
+           "cf1=6265" not in ev:
+            raise Exception("Unexpected event contents (AP): " + ev)
+
+        ev = dev[0].wait_event(["CTRL-EVENT-CHANNEL-SWITCH"], timeout=5)
+        if ev is None:
+            raise Exception("Channel switch event not received (STA)")
+        if "freq=6135" not in ev or \
+           "ch_width=320 MHz" not in ev or \
+           "cf1=6265" not in ev:
+            raise Exception("Unexpected event contents (STA): " + ev)
+
+        hwsim_utils.test_connectivity(dev[0], hapd)
+
+        dev[0].request("DISCONNECT")
+        dev[0].wait_disconnected()
+        hapd.wait_sta_disconnect()
+        hapd.disable()
+    finally:
+        dev[0].set("sae_pwe", "0")
+        dev[0].cmd_execute(['iw', 'reg', 'set', '00'])
+        wait_regdom_changes(dev[0])
 
 def check_anqp(dev, bssid):
     if "OK" not in dev.request("ANQP_GET " + bssid + " 258"):
@@ -2203,8 +2511,9 @@ def get_mld_devs(hapd_iface, count, prefix, rnr=False):
 
     return [hapd_mld1_link0, hapd_mld1_link1, hapd_mld2_link0, hapd_mld2_link1]
 
-def stop_mld_devs(hapds, pid):
-    pid = pid + ".hostapd.pid"
+def stop_mld_devs(hapds, prefix):
+    pid = prefix + ".hostapd.pid"
+    log = prefix + ".hostapd-log"
 
     if "OK" not in hapds[0].request("TERMINATE"):
         raise Exception("Failed to terminate hostapd process")
@@ -2221,6 +2530,11 @@ def stop_mld_devs(hapds, pid):
             break
     if os.path.exists(pid):
         raise Exception("PID file exits after process termination")
+
+    with open(log, 'rb') as f:
+        log_data = f.read()
+        if b'WPA_TRACE:' in log_data:
+            raise Exception(f'WPA_TRACE messages found in {log}')
 
 def eht_parse_rnr(bss, rnr=False, exp_bssid=None):
         partner_rnr_pattern = re.compile(".*ap_info.*, mld ID=0, link ID=",
@@ -2410,6 +2724,74 @@ def test_eht_mlo_color_change(dev, apdev):
 
         hapd0.dump_monitor()
         hapd1.dump_monitor()
+
+def _test_eht_mld_invalid_link(hapd_iface, wpas_iface, test_params,
+                               key_mgmt="SAE", pwe="1", rsn_pairwise=None):
+    wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+    wpas.interface_add(wpas_iface)
+
+    passphrase = 'asdf-qwer-tzui-ghjk'
+    ssid = "mld_ap_two_links"
+
+    params = eht_mld_ap_wpa2_params(ssid, passphrase, key_mgmt=key_mgmt,
+                                    mfp="2", pwe=pwe)
+    if rsn_pairwise is not None:
+        params['rsn_pairwise'] = rsn_pairwise
+    hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
+
+    params = eht_mld_ap_wpa2_params(ssid, passphrase, key_mgmt="SAE", mfp="2",
+                                    pwe="1")
+    params['channel'] = '6'
+    hapd1 = eht_mld_enable_ap(hapd_iface, 1, params)
+
+    wpas.set("sae_pwe", "1")
+    wpas.set("sae_groups", "19 20 21")
+    wpas.connect(ssid, psk=passphrase, scan_freq="2437",
+                 key_mgmt="WPA-PSK SAE SAE-EXT-KEY",
+                 pairwise="CCMP GCMP-256", group="CCMP GCMP-256",
+                 ieee80211w="2")
+
+    filters = [
+        'wlan.fc.type_subtype == 0x0000 && wlan.ext_tag.number == 107 && wlan.eht.multi_link.type_0.sta_profile_count == 0',
+        f'wlan.fc.type_subtype == 0x0000 && wlan.ext_tag.number == 107 && wlan.ext_tag.data == 00:01:09:{wpas.own_addr()}:00:00'
+    ]
+    out = run_tshark(os.path.join(test_params['logdir'], 'hwsim0.pcapng'),
+                     filters, display=['frame.number'])
+    logger.debug("tshark output: " + str(out))
+    if not out.splitlines():
+        raise Exception('No ML association found or wrong number of STA profiles')
+
+    eht_verify_status(wpas, hapd1, 2437, 20, is_ht=True, mld=True,
+                      valid_links=2, active_links=2)
+    eht_verify_wifi_version(wpas)
+    traffic_test(wpas, hapd0)
+
+def test_eht_mld_invalid_link(dev, apdev, params):
+    """EHT AP MLD where one AP advertises only WPA-PSK and the other SAE"""
+
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        _test_eht_mld_invalid_link(hapd_iface, wpas_iface, params,
+                                   key_mgmt="WPA-PSK", pwe=None)
+
+def test_eht_mld_invalid_link_akm(dev, apdev, params):
+    """EHT AP MLD where one AP uses a different AKM cipher"""
+
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        _test_eht_mld_invalid_link(hapd_iface, wpas_iface, params,
+                                   key_mgmt="SAE-EXT-KEY", pwe="1")
+
+def test_eht_mld_invalid_link_pairwise(dev, apdev, params):
+    """EHT AP MLD where one AP uses a different pairwise cipher"""
+
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        _test_eht_mld_invalid_link(hapd_iface, wpas_iface, params,
+                                   rsn_pairwise="GCMP-256")
 
 def test_eht_mld_control_socket_connectivity(dev, apdev):
     """AP MLD control socket connectivity"""
@@ -2605,3 +2987,312 @@ def test_eht_mld_no_common_key_mgmt(dev, apdev):
 
         eht_verify_wifi_version(wpas)
         traffic_test(wpas, hapd_selected)
+
+def test_eht_ml_setup_reconfig_AB_A_AB(dev, apdev, params):
+        """EHT MLD with two links. ML Setup reconfig link removal and addition"""
+        with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+            HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+            wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+            wpas.interface_add(wpas_iface)
+            check_sae_capab(wpas)
+
+            # Associate AP and STA in two links
+            ssid = "eht_ml_reconf"
+            passphrase = 'qwertyuiop'
+
+            ap_params = eht_mld_ap_wpa2_params(ssid, passphrase,
+                                            key_mgmt="SAE", mfp="2", pwe='1')
+            hapd0 = eht_mld_enable_ap(hapd_iface, 0, ap_params)
+
+            ap_params['channel'] = '6'
+            hapd1 = eht_mld_enable_ap(hapd_iface, 1, ap_params)
+
+            wpas.set("sae_pwe", "1")
+            wpas.connect(ssid, sae_password=passphrase, scan_freq="2412 2437",
+                         key_mgmt="SAE", ieee80211w="2")
+
+            eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                              valid_links=3, active_links=3)
+            eht_verify_wifi_version(wpas)
+            traffic_test(wpas, hapd0)
+
+            # Prepare and send ML Setup reconfig link removal for link id=1
+            link_id = '1'
+            sta = hapd0.get_sta(wpas.own_addr())
+
+            if "OK" not in wpas.request("SETUP_LINK_RECONFIG delete={}".format(link_id)):
+                raise Exception("Failed to request link reconfig removal for link={}".format(link_id))
+
+            filters = ["wlan.fc.type_subtype == 0x000d && " +
+                       "(wlan.sa == {} && wlan.da == {})".format(hapd0.own_addr(), sta['peer_addr[0]'])]
+            out = run_tshark(os.path.join(params['logdir'], 'hwsim0.pcapng'),
+                             filters, display=['frame.number'])
+            if not out.splitlines():
+                raise Exception('No Link Reconfig response frame found for removal')
+
+            ev = hapd0.wait_event(["CTRL-EVENT-LINK-STA-REMOVED"], timeout=10)
+            if ev is None:
+                raise Exception("Link STA removal event not seen")
+
+            if "sta={} link_id={}".format(wpas.own_addr(), link_id) not in ev:
+                raise Exception("Unexpected sta/link id for ML Setup reconfig link removal")
+
+            # Prepare and send ML Setup reconfig link add for link id=1
+            sta = hapd0.get_sta(wpas.own_addr())
+
+            if "OK" not in wpas.request("SETUP_LINK_RECONFIG add={}".format(link_id)):
+                raise Exception("Failed to request link reconfig add for link={}".format(link_id))
+
+            filters = ["wlan.fc.type_subtype == 0x000d && " +
+                       "(wlan.sa == {} && (wlan.da == {}))".format(hapd0.own_addr(), sta['peer_addr[0]'])]
+            out = run_tshark(os.path.join(params['logdir'], 'hwsim0.pcapng'),
+                             filters, display=['frame.number'])
+            if len(out.splitlines()) < 2:
+                raise Exception('No Link Reconfig response frame found for addition')
+
+            ev = hapd0.wait_event(["CTRL-EVENT-LINK-STA-ADDED"], timeout=10)
+            if ev is None:
+                raise Exception("Link STA addition event not seen")
+
+            if "sta={} link_id={}".format(wpas.own_addr(), link_id) not in ev:
+                raise Exception("Unexpected sta/link id for ML Setup reconfig link addition")
+
+            sta = hapd0.get_sta(wpas.own_addr())
+            try:
+                sta['peer_addr[1]']
+            except KeyError:
+                raise Exception('Link failed to add using ML Setup reconfig')
+
+            if "OK" not in hapd0.request("REKEY_GTK"):
+                raise Exception("REKEY_GTK failed")
+
+            ev = wpas.wait_event(["MLO RSN: Group rekeying completed"],
+                                 timeout=2)
+            if ev is None:
+                raise Exception("GTK rekey timed out after link addition")
+
+def test_eht_ml_setup_reconfig_proto(dev, apdev, params):
+    """EHT MLD with two links and link reconfiguration protocol testing"""
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+         HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        check_sae_capab(wpas)
+
+        # Associate AP and STA in two links
+        ssid = "eht_ml_reconf"
+        passphrase = 'qwertyuiop'
+
+        ap_params = eht_mld_ap_wpa2_params(ssid, passphrase,
+                                           key_mgmt="SAE", mfp="2", pwe='1')
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, ap_params)
+
+        ap_params['channel'] = '6'
+        hapd1 = eht_mld_enable_ap(hapd_iface, 1, ap_params)
+
+        wpas.set("sae_pwe", "1")
+        wpas.connect(ssid, sae_password=passphrase, scan_freq="2412 2437",
+                     key_mgmt="SAE", ieee80211w="2")
+
+        eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                          valid_links=3, active_links=3)
+
+        hapd0.set("ext_mgmt_frame_handling", "1")
+        hapd1.set("ext_mgmt_frame_handling", "1")
+
+        # Prepare and send ML Setup reconfig link removal for link id=1
+        if "OK" not in wpas.request("SETUP_LINK_RECONFIG delete=1"):
+            raise Exception("Failed to request link reconfig removal")
+
+        for i in wpas.request("MLO_STATUS").splitlines():
+            name, val = i.split('=')
+            if name == 'sta_link_addr':
+                link_addr = val.replace(':', '')
+                break
+
+        # Modify the Link Reconfiguration Request frame to request both links
+        # to be deleted.
+        while True:
+            req0 = hapd0.mgmt_rx()
+            if req0 and req0['subtype'] == 13:
+                frame = req0['frame']
+                hdr = frame[0:24]
+                hdr2 = frame[24:27]
+                mle = frame[27:50]
+                prof = binascii.unhexlify("0009a00107" + link_addr)
+                mle2 = struct.pack('BB', mle[0], mle[1] + len(prof)) + mle[2:] + prof
+                req = binascii.hexlify(hdr + hdr2 + mle2).decode()
+                hapd0.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + req)
+                ev = hapd0.wait_event(["MGMT-TX-STATUS"], timeout=5)
+                if ev is None:
+                    raise Exception("Management frame TX status not reported")
+                cmd = "MGMT_TX_STATUS_PROCESS %s" % (" ".join(ev.split(' ')[1:4]))
+                if "OK" not in hapd0.request(cmd):
+                    raise Exception("MGMT_TX_STATUS_PROCESS failed")
+                break
+            req1 = hapd1.mgmt_rx()
+            if req1 and req1['subtype'] == 13:
+                frame = req0['frame']
+                hdr = frame[0:24]
+                hdr2 = frame[24:27]
+                mle = frame[27:50]
+                prof = binascii.unhexlify("0009a00107" + link_addr)
+                mle2 = struct.pack('BB', mle[0], mle[1] + len(prof)) + mle[2:] + prof
+                req = binascii.hexlify(hdr + hdr2 + mle2).decode()
+                hapd1.request("MGMT_RX_PROCESS freq=2437 datarate=0 ssi_signal=-30 frame=" + req)
+                ev = hapd1.wait_event(["MGMT-TX-STATUS"], timeout=5)
+                if ev is None:
+                    raise Exception("Management frame TX status not reported")
+                cmd = "MGMT_TX_STATUS_PROCESS %s" % (" ".join(ev.split(' ')[1:4]))
+                if "OK" not in hapd1.request(cmd):
+                    raise Exception("MGMT_TX_STATUS_PROCESS failed")
+                break
+            if not req0 and not req1:
+                raise Exception("No link reconfig request seen")
+
+        hapd0.set("ext_mgmt_frame_handling", "0")
+        hapd1.set("ext_mgmt_frame_handling", "0")
+
+        # hostapd rejects the link 0 deletion request since that would have
+        # left no remaining links. Verify the response is send and received.
+
+        ev = hapd0.wait_event(["CTRL-EVENT-LINK-STA-REMOVED"], timeout=10)
+        if ev is None:
+            raise Exception("Link STA removal event not seen")
+
+        ev = wpas.wait_event(["CTRL-EVENT-LINK-RECONFIG"], timeout=1)
+        if ev is None:
+            raise Exception("Link removal event not seen")
+
+def test_eht_mld_and_autogo(dev, apdev):
+    """EHT MLD connection and autonomous P2P GO on the station device"""
+    with HWSimRadio(use_mlo=True, n_channels=2) as (hapd0_radio, hapd0_iface), \
+        HWSimRadio(use_mlo=True, n_channels=2) as (wpas_radio, wpas_iface):
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+
+        ssid = "ap_mld"
+        params = eht_mld_ap_wpa2_params(ssid, key_mgmt="OWE", mfp="2")
+
+        hapds = []
+        freqs = ""
+        for i in range(1, 3):
+            params['channel'] = str(i)
+            freqs += str(2407 + 5 * i) + " "
+            hapds.append(eht_mld_enable_ap(hapd0_iface, i - 1, params))
+
+        wpas.connect(ssid, scan_freq=freqs, key_mgmt="OWE", ieee80211w="2")
+        eht_verify_status(wpas, hapds[0], 2412, 20, is_ht=True, mld=True,
+                          valid_links=0x03, active_links=0x03)
+        eht_verify_wifi_version(wpas)
+        hwsim_utils.test_connectivity(wpas, hapds[0])
+
+        res = autogo(wpas)
+        if "p2p-wlan" not in res['ifname']:
+            raise Exception("Unexpected group interface name on GO")
+
+        if res['ifname'] not in utils.get_ifnames():
+            raise Exception("Could not find group interface netdev")
+
+        if res['freq'] != "2412" and res['freq'] != "2417":
+            raise Exception("Unexpected group interface frequency")
+
+        connect_cli(wpas, dev[0])
+        wpas.remove_group()
+
+        dev[0].wait_go_ending_session()
+        if res['ifname'] in utils.get_ifnames():
+            raise Exception("Group interface netdev was not removed")
+
+def eht_mld_preferred_bssid_connectivity(hapd0, hapd1, wpas, ssid, password,
+                                         valid_links=3, bssid=None):
+    wpas.set("sae_groups", "")
+    wpas.connect(ssid, sae_password=password, scan_freq="2412 2437",
+                 key_mgmt="SAE", ieee80211w="2", beacon_prot="1",
+                 bssid=bssid)
+    eht_verify_status(wpas, hapd0, 2412, 20, is_ht=True, mld=True,
+                      valid_links=valid_links, active_links=valid_links)
+    eht_verify_wifi_version(wpas)
+
+    traffic_test(wpas, hapd0)
+    traffic_test(wpas, hapd1)
+
+def test_eht_mld_preferred_bssid(dev, apdev):
+    """Non-AP MLD with preferred BSSID and AP MLD"""
+    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
+        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
+
+        ap_link0_bssid = "02:00:00:01:00:01"
+        ap_link1_bssid = "02:00:00:01:00:02"
+        ap_mld_addr = "02:00:00:00:01:28"
+        unknown_bssid = "02:00:00:00:01:43"
+
+        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
+        wpas.interface_add(wpas_iface)
+        check_sae_capab(wpas)
+
+        password = 'qwertyuiop'
+        ssid = "mld_ap_sae_two_link"
+        params = eht_mld_ap_wpa2_params(ssid, password,
+                                        key_mgmt="SAE", mfp="2", pwe='1',
+                                        beacon_prot=1)
+        params["bssid"] = ap_link0_bssid
+        params["mld_addr"] = ap_mld_addr
+
+        hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
+
+        params['channel'] = '6'
+        params["bssid"] = ap_link1_bssid
+
+        hapd1 = eht_mld_enable_ap(hapd_iface, 1, params)
+
+        wpas.set("sae_pwe", "1")
+
+        # Case 1: Don't force any BSSID
+        try:
+            eht_mld_preferred_bssid_connectivity(hapd0, hapd1, wpas, ssid,
+                                                 password)
+        except:
+            raise Exception("Connection failed without forcing any BSSID!")
+        else:
+            logger.info("Connection OK without forcing any BSSID")
+
+        wpas.request("REMOVE_NETWORK all")
+        wpas.wait_disconnected()
+
+        # Case 2: Force ap_link0_bssid
+        try:
+            eht_mld_preferred_bssid_connectivity(hapd0, hapd1, wpas, ssid,
+                                                 password,
+                                                 bssid=ap_link0_bssid)
+        except:
+            raise Exception(f"Connection failed while forcing link0 BSSID: {ap_link0_bssid}")
+        else:
+            logger.info(f"Connection OK while forcing link0 BSSID: {ap_link0_bssid}")
+
+        wpas.request("REMOVE_NETWORK all")
+        wpas.wait_disconnected()
+
+        # Case 3: Force ap_link1_bssid
+        try:
+            eht_mld_preferred_bssid_connectivity(hapd0, hapd1, wpas, ssid,
+                                                 password,
+                                                 bssid=ap_link1_bssid)
+        except:
+            raise Exception(f"Connection failed while forcing link1 BSSID: {ap_link1_bssid}")
+        else:
+            logger.info(f"Connection OK while forcing link1 BSSID: {ap_link1_bssid}")
+
+        wpas.request("REMOVE_NETWORK all")
+        wpas.wait_disconnected()
+
+        # Case 4: Force an unknown BSSID, not expecting connection
+        try:
+            eht_mld_preferred_bssid_connectivity(hapd0, hapd1, wpas, ssid,
+                                                 password,
+                                                 bssid=unknown_bssid)
+        except:
+            logger.info(f"Connection failed as expected with unknown bssid: {unknown_bssid}")

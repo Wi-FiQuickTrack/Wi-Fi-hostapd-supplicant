@@ -77,7 +77,9 @@ long_tests = ["ap_roam_open",
               "proxyarp_open_ebtables_ipv6",
               "radius_failover",
               "obss_scan_40_intolerant",
-              "dbus_connect_oom",
+              "dbus_connect_oom_1_100",
+              "dbus_connect_oom_101_200",
+              "dbus_connect_oom_201_300",
               "proxyarp_open",
               "proxyarp_open_ipv6",
               "ap_wps_iteration",
@@ -104,6 +106,11 @@ uml_issue_tests = ["eht_connect_invalid_link",
                    "ap_open_ps_mc_buf",
                    "wmediumd_path_rann",
                    "mbo_assoc_disallow",
+                   "mesh_scan_oom",
+                   "fst_session_oom",
+                   "authsrv_oom",
+                   "gas_failures",
+                   "prefer_ht40",
                    "ieee8021x_reauth_wep"]
 
 # Test cases that depend on dumping full process memory
@@ -254,11 +261,20 @@ def vm_next_step(_vm, scr, test_queue):
             scr.addstr("shutting down")
         logger.info("VM[%d] shutting down" % _vm['idx'])
         return
+    if _vm['max_tests'] and _vm['started_tests'] >= _vm['max_tests']:
+        _vm['proc'].stdin.write(b'\n')
+        _vm['proc'].stdin.flush()
+        if _vm['idx'] < status_line:
+            scr.addstr("shutting down for VM restart")
+        logger.info("VM[%d] shutting down for VM restart" % _vm['idx'])
+        _vm['restart'] = True
+        return
     (name, count) = test_queue.pop(0)
     _vm['current_name'] = name
     _vm['current_count'] = count
     _vm['proc'].stdin.write(name.encode() + b'\n')
     _vm['proc'].stdin.flush()
+    _vm['started_tests'] += 1
     if _vm['idx'] < status_line:
         scr.addstr(name)
     logger.debug("VM[%d] start test %s" % (_vm['idx'], name))
@@ -315,7 +331,14 @@ def vm_terminated(_vm, scr, sel, test_queue):
         for i in range(num_servers):
             if vm[i]['proc']:
                 num_vm += 1
-        if len(test_queue) > num_vm:
+        if _vm['restart']:
+            if _vm['idx'] < status_line:
+                scr.addstr("restarting VM")
+            logger.info("VM[%d] restarting VM" % _vm['idx'])
+            updated = True
+            _vm['started_tests'] = 0
+            _vm['cmd'] = _vm['orig_cmd']
+        elif len(test_queue) > num_vm:
             if _vm['idx'] < status_line:
                 scr.addstr("unexpected exit")
             logger.info("VM[%d] unexpected exit" % _vm['idx'])
@@ -558,6 +581,9 @@ def main():
                    help="enable telnet server inside VMs, specify the base port here")
     p.add_argument('--nocurses', dest='nocurses', action='store_const',
                    const=True, default=False, help="Don't use curses for output")
+    p.add_argument('--max-tests', dest='maxtests',
+                   metavar='<maximum number of tests per VM>', type=int,
+                   help="limit the number of test cases to be executed per a VM instance")
     p.add_argument('params', nargs='*')
     args = p.parse_args()
 
@@ -601,7 +627,8 @@ def main():
         lst = subprocess.Popen(cmd, stdout=subprocess.PIPE)
         for l in lst.stdout.readlines():
             name = l.decode().split(' ')[0]
-            tests.append(name)
+            if len(name) > 0:
+                tests.append(name)
     if len(tests) == 0:
         sys.exit("No test cases selected")
 
@@ -662,6 +689,7 @@ def main():
         vm[i]['starting'] = False
         vm[i]['started'] = False
         vm[i]['cmd'] = cmd
+        vm[i]['orig_cmd'] = cmd
         vm[i]['proc'] = None
         vm[i]['out'] = ""
         vm[i]['pending'] = ""
@@ -672,6 +700,10 @@ def main():
         vm[i]['current_name'] = None
         vm[i]['last_stdout'] = None
         vm[i]['killed'] = False
+        vm[i]['max_tests'] = args.maxtests if args.maxtests else None
+        vm[i]['started_tests'] = 0
+        vm[i]['restart'] = False
+
     print('')
 
     if not args.nocurses:

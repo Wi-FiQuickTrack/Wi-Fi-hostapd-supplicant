@@ -222,7 +222,8 @@ class WpaSupplicant:
 
     def interface_add(self, ifname, config="", driver="nl80211",
                       drv_params=None, br_ifname=None, create=False,
-                      set_ifname=True, all_params=False, if_type=None):
+                      set_ifname=True, all_params=False, if_type=None,
+                      addr=None):
         status, groups = self.host.execute(["id"])
         if status != 0:
             group = "admin"
@@ -242,6 +243,8 @@ class WpaSupplicant:
             cmd += '\tcreate'
             if if_type:
                 cmd += '\t' + if_type
+                if addr is not None:
+                    cmd += '\t' + addr
         if all_params and not create:
             if not br_ifname:
                 cmd += '\t'
@@ -1143,7 +1146,12 @@ class WpaSupplicant:
                       "max_idle",
                       "ssid_protection",
                       "sae_pwe",
-                      "enable_4addr_mode"]
+                      "sae_password_id_change",
+                      "enable_4addr_mode",
+                      "pmksa_privacy",
+                      "eap_over_auth_frame",
+                      "security_profiles",
+                      "disable_uhr"]
         for field in not_quoted:
             if field in kwargs and kwargs[field]:
                 self.set_network(id, field, kwargs[field])
@@ -1348,12 +1356,10 @@ class WpaSupplicant:
         return res.split(' ')
 
     def get_bss(self, bssid, ifname=None):
-        if not ifname or ifname == self.ifname:
+        if not ifname:
             res = self.request("BSS " + bssid)
-        elif ifname == self.group_ifname:
-            res = self.group_request("BSS " + bssid)
         else:
-            return None
+            res = self.global_request("IFNAME=" + ifname + " BSS " + bssid)
 
         if "FAIL" in res:
             return None
@@ -1763,3 +1769,21 @@ class WpaSupplicant:
         if addr and addr not in ev:
             raise Exception("Unexpected STA address in disconnection event: " + ev)
         return ev
+
+    def get_iface_addr(self, ifname):
+        ifaces = self.global_request("STATUS")
+        addr = None
+        lines = ifaces.split('\n')
+        for i, line in enumerate(lines):
+            if line.startswith('ifname=' + ifname):
+                # The address should be on the next line
+                if i + 1 < len(lines):
+                    addr_line = lines[i + 1]
+                    if addr_line.startswith('address='):
+                        addr = addr_line.split('=')[1]
+                        break
+
+        if addr is None:
+            raise Exception(f"Failed to get {ifname} address from STATUS output")
+
+        return addr
